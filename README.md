@@ -72,8 +72,10 @@ Loopback listeners stay out of the ports table, and the note under the filters s
 | `config.example.json` | Template for services, sites, trusted IPs, expected public ports, and log paths. Copy it to `config.json`. |
 | `public/` | The web page. |
 | `collect.ps1` | Collector that runs as SYSTEM every 2 minutes (see below). |
+| `update.ps1` | Installs a newer GitHub release. The Windows setup registers it as a scheduled task. |
+| `version.json` | The version this copy was built from. A release replaces it with the tag. |
 | `setup.ps1` | Downloads a GitHub release and installs or updates the server. |
-| `install.ps1` | Registers the service, permissions, and collector. The Windows setup program runs this. |
+| `install.ps1` | Registers the service, permissions, the collector, and the updater. The Windows setup program runs this. |
 | `installer/` | Builds `ServiceDashboard-Setup.exe` and `ServiceDashboard.dmg`. |
 | `state/` | History and site-check data (created by the installer). |
 | `collected/` | Collector output (created by the installer). |
@@ -92,8 +94,9 @@ On a new server, setup writes `config.json` from the example. Edit that file (us
 - **`expectedPublicPorts`:** ports that are *meant* to be open to everyone. Anything else that's reachable is flagged as unexpected.
 - **`sites`:** URLs to check every minute.
 - **`attackSources`:** the MariaDB error log and the Caddy log folder.
-- **`notify`:** optional. `url` is where to POST when something changes (a service stops or starts, a site goes down or comes back, a certificate crosses 14 or 7 days, an unexpected port appears or clears, the collector goes quiet, or an installed program falls behind its latest patch, drops out of security support, or is current again). `token` is sent as a bearer token when the receiver needs one. Leave `url` empty to stay silent. Discord, Slack, and ntfy URLs are recognized; anything else gets a JSON body with `message`, `text`, and `content`. The current state is saved first and is not sent, so restarting the dashboard does not repeat it.
+- **`notify`:** optional. `url` is where to POST when something changes (a service stops or starts, a site goes down or comes back, a certificate crosses 14 or 7 days, an unexpected port appears or clears, the collector goes quiet, or an installed program falls behind its latest patch, drops out of security support, or is current again). It also sends a note when a newer dashboard release is published, and when that update has been installed. `token` is sent as a bearer token when the receiver needs one. Leave `url` empty to stay silent. Discord, Slack, and ntfy URLs are recognized; anything else gets a JSON body with `message`, `text`, and `content`. The current state is saved first and is not sent, so restarting the dashboard does not repeat it.
 - **`patches`:** optional. Leave it out and the page tracks whichever supported programs are installed. Set it to limit that list, or to point at an exe the search did not find. A listed program that is not there is shown as not installed, and is not counted on the badge. Known ids: `nodejs`, `php`, `mariadb`, `mysql`, `caddy`, `gitea`, `python`, `go`, `nginx`, `postgresql`, `redis`.
+- **`updates`:** optional. Leave it out and a Windows install updates itself. `"enabled": false` keeps the scheduled task but skips installing. The release it watches is `JaredScar/LocalServiceManager`.
 
 Then open http://127.0.0.1:3090. After you only change `config.json`, re-run `C:\apps\svcdash\install.ps1`.
 
@@ -105,7 +108,15 @@ The same release also includes `setup.ps1` if you would rather install from Powe
 
 Open [ServiceDashboard.dmg](https://github.com/JaredScar/LocalServiceManager/releases/latest/download/ServiceDashboard.dmg) and drag Service Dashboard to Applications.
 
-The first time macOS blocks it, right-click the app, choose Open, and confirm. On a Mac the service list and the security page use sample data, because controlling Windows services and reading the Windows firewall happen on the server. Site checks from the Mac are real. Settings and history are stored in `~/Library/Application Support/Service Dashboard`.
+The first time macOS blocks it, right-click the app, choose Open, and confirm. On a Mac the service list and the security page use sample data, because controlling Windows services and reading the Windows firewall happen on the server. Site checks from the Mac are real. Settings and history are stored in `~/Library/Application Support/Service Dashboard`. The Mac app does not replace itself; when a release is newer, the page says so and links to the release.
+
+## Automatic updates
+
+A Windows install checks GitHub about once an hour. `install.ps1` registers the scheduled task **`\svcdash\svcdash-update`**, which runs `update.ps1` as SYSTEM. When the latest release tag is newer than `version.json`, the task downloads `LocalServiceManager.zip`, keeps `config.json`, `state\`, `collected\`, and `logs\`, and runs `install.ps1` again. The dashboard stops for a few seconds. If the new copy does not answer, the task puts the previous copy back.
+
+The dashboard service can read that script and cannot change it, same as the collector. The header shows the running version. A banner appears when a newer release exists, and **Check now** asks GitHub again. The task is what installs it. Running `node server.js` yourself, or opening the Mac app, only shows the banner.
+
+The first install of this updater still has to come from the setup program. After that, later releases install themselves. Set `"updates": { "enabled": false }` in `config.json` to stop that. The check is written to `logs\update.log`.
 
 ## How the Security page gets its data
 

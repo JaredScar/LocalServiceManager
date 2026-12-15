@@ -44,6 +44,8 @@ nssm set $svc AppRotateBytes 5242880 | Out-Null
 nssm set $svc Start SERVICE_DELAYED_AUTO_START | Out-Null
 nssm set $svc AppExit Default Restart | Out-Null
 nssm set $svc AppRestartDelay 5000 | Out-Null
+# The page uses this to tell an installed copy apart from a checkout it must not overwrite.
+nssm set $svc AppEnvironmentExtra "SVCDASH_SERVICE=1" | Out-Null
 
 # Run as its own virtual account, not Administrator or SYSTEM
 sc.exe config $svc obj= "NT SERVICE\$svc" | Out-Null
@@ -62,8 +64,14 @@ icacls "$Dir\state" /grant "NT SERVICE\${svc}:(OI)(CI)M" | Out-Null
 New-Item -ItemType Directory "$Dir\collected" -Force | Out-Null
 icacls "$Dir\collected" /inheritance:r /grant "Administrators:(OI)(CI)F" "SYSTEM:(OI)(CI)F" "NT SERVICE\${svc}:(OI)(CI)RX" | Out-Null
 
-# collect.ps1 runs as SYSTEM, so only administrators may change it
+# collect.ps1 and update.ps1 run as SYSTEM, so only administrators may change them
 icacls "$Dir\collect.ps1" /inheritance:r /grant "Administrators:F" "SYSTEM:F" "NT SERVICE\${svc}:R" | Out-Null
+if (Test-Path "$Dir\update.ps1") {
+  icacls "$Dir\update.ps1" /inheritance:r /grant "Administrators:F" "SYSTEM:F" "NT SERVICE\${svc}:R" | Out-Null
+}
+if (Test-Path "$Dir\version.json") {
+  icacls "$Dir\version.json" /inheritance:r /grant "Administrators:F" "SYSTEM:F" "NT SERVICE\${svc}:R" | Out-Null
+}
 
 "`n--- Log access ---"
 $logPaths = @()
@@ -130,6 +138,20 @@ Register-ScheduledTask -TaskName $taskName -TaskPath $taskPath -Action $action -
   -Description 'Service Dashboard: collects listening ports, firewall rules and logon events for the Security page.' -Force | Out-Null
 Start-ScheduledTask -TaskPath $taskPath -TaskName $taskName
 "Scheduled task: $taskPath$taskName (every 2 minutes, as SYSTEM)"
+
+# --- Updater scheduled task (runs as SYSTEM about once an hour) ---
+if (Test-Path "$Dir\update.ps1") {
+  "`n--- Updates ---"
+  $updateName = 'svcdash-update'
+  $updateAction = New-ScheduledTaskAction -Execute 'powershell.exe' `
+    -Argument "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$Dir\update.ps1`" -Dir `"$Dir`""
+  $updateEvery = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(5) -RepetitionInterval (New-TimeSpan -Hours 1) -RepetitionDuration (New-TimeSpan -Days 3650)
+  $updateBoot = New-ScheduledTaskTrigger -AtStartup
+  $updateSettings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes 15) -MultipleInstances IgnoreNew -StartWhenAvailable
+  Register-ScheduledTask -TaskName $updateName -TaskPath $taskPath -Action $updateAction -Trigger $updateEvery, $updateBoot -Principal $principal -Settings $updateSettings `
+    -Description 'Service Dashboard: installs a newer GitHub release. Keeps config.json, state, collected, and logs.' -Force | Out-Null
+  "Scheduled task: $taskPath$updateName (about once an hour, as SYSTEM)"
+}
 
 $out = "$Dir\collected\security.json"
 for ($i = 0; $i -lt 30 -and -not (Test-Path $out); $i++) { Start-Sleep 2 }

@@ -235,7 +235,10 @@ async function loadServices() {
     if (state.selected) renderFileTabs();
     notifyServices();
   } catch (e) {
-    if (state.online) showBanner(`Lost connection to the dashboard (${e.message}). Retrying…`);
+    if (state.online) {
+      connectionBanner = `Lost connection to the dashboard (${e.message}). Retrying…`;
+      paintBanner();
+    }
     state.online = false;
   }
 }
@@ -252,23 +255,81 @@ function notifyServices() {
   }
 }
 
+let updateInfo = null;
+let statusBanner = '';
+let connectionBanner = '';
+
+function releaseUrlOk(url) {
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === 'https:' && parsed.hostname === 'github.com' && /^\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/releases\/tag\/v\d+\.\d+\.\d+$/.test(parsed.pathname);
+  } catch {
+    return false;
+  }
+}
+
+function paintBanner() {
+  const b = $('banner');
+  b.replaceChildren();
+  if (connectionBanner) {
+    b.append(document.createTextNode(connectionBanner));
+    b.hidden = false;
+    return;
+  }
+  if (statusBanner) {
+    b.append(document.createTextNode(statusBanner));
+    b.hidden = false;
+    return;
+  }
+  const info = updateInfo;
+  if (!info || !info.message) {
+    b.hidden = true;
+    return;
+  }
+  b.hidden = false;
+  b.append(document.createTextNode(info.message));
+  if (releaseUrlOk(info.releaseUrl)) {
+    b.append(document.createTextNode(' '));
+    const link = el('a', null, 'Release notes');
+    link.href = info.releaseUrl;
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+    b.append(link);
+  }
+  if (info.behind || info.phase === 'failed') {
+    const check = el('button', 'btn btn-xs', 'Check now');
+    check.type = 'button';
+    check.addEventListener('click', () => refreshUpdates(true));
+    b.append(check);
+  }
+}
+
 function renderBanner(data) {
-  if (data.statusError) showBanner(`Service status unavailable: ${data.statusError}`);
-  else hideBanner();
+  connectionBanner = '';
+  statusBanner = data.statusError ? `Service status unavailable: ${data.statusError}` : '';
+  paintBanner();
   const dot = $('host-dot');
   if (dot) dot.className = 'dot ' + (data.statusError ? 'bad' : 'ok');
   const host = $('hostname');
   if (host) host.textContent = (data.system && data.system.hostname) || (data.mock ? 'sample' : 'this server');
 }
 
-function showBanner(text) {
-  const b = $('banner');
-  b.textContent = text;
-  b.hidden = false;
-}
-
-function hideBanner() {
-  $('banner').hidden = true;
+async function refreshUpdates(force) {
+  try {
+    updateInfo = force ? await postJson('/api/updates/check') : await api('/api/updates');
+  } catch (e) {
+    if (force) toast(e.message || 'Could not check for updates', 'warn');
+    return;
+  }
+  const ver = $('app-version');
+  const sep = $('ver-sep');
+  if (ver && updateInfo.version) {
+    ver.hidden = false;
+    if (sep) sep.hidden = false;
+    ver.textContent = `v${updateInfo.version}`;
+    ver.title = updateInfo.behind && updateInfo.latest ? `${updateInfo.latest} is available` : 'Installed version';
+  }
+  paintBanner();
 }
 
 function statTile(label, value, sub, pct, level) {
@@ -924,6 +985,7 @@ function restorePrefs() {
 function wire() {
   $('refresh').addEventListener('click', () => {
     loadServices();
+    refreshUpdates(false);
     if (currentPage === 'services') {
       if (state.selected !== null) loadLog(false);
     } else if (pages[currentPage] && pages[currentPage].refresh) {
@@ -1058,6 +1120,10 @@ async function init() {
   restorePrefs();
   wire();
   await loadServices();
+  refreshUpdates(false);
+  setInterval(() => {
+    if (!document.hidden) refreshUpdates(false);
+  }, 60e3);
   route();
   window.addEventListener('hashchange', route);
 

@@ -23,6 +23,10 @@
     "token": ""
   },
 
+  "updates": {
+    "enabled": true
+  },
+
   "patches": [
     { "id": "nodejs" },
     { "id": "php", "exe": "C:/php/php.exe" },

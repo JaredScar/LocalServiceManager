@@ -15,7 +15,25 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Pack the zip
-        run: git archive --format=zip --output=LocalServiceManager.zip HEAD
+        shell: pwsh
+        run: |
+          $ver = "${{ github.ref_name }}" -replace '^v', ''
+          if ($ver -notmatch '^\d+\.\d+\.\d+$') { throw "Tag must look like v1.2.3" }
+          Set-Content -LiteralPath version.json -Value (@{ version = $ver } | ConvertTo-Json -Compress) -Encoding ascii
+          git archive --format=zip --output=LocalServiceManager.zip HEAD
+          foreach ($name in 'System.IO.Compression', 'System.IO.Compression.ZipFile', 'System.IO.Compression.FileSystem') {
+            try { Add-Type -AssemblyName $name -ErrorAction Stop } catch { }
+          }
+          if (-not ('System.IO.Compression.ZipFile' -as [type])) { throw 'Could not load ZipFile' }
+          $zip = [System.IO.Compression.ZipFile]::Open((Resolve-Path LocalServiceManager.zip), 'Update')
+          $existing = $zip.GetEntry('version.json')
+          if ($existing) { $existing.Delete() }
+          $entry = $zip.CreateEntry('version.json')
+          $stream = $entry.Open()
+          $bytes = [Text.Encoding]::ASCII.GetBytes((Get-Content -Raw -LiteralPath version.json).Trim())
+          $stream.Write($bytes, 0, $bytes.Length)
+          $stream.Dispose()
+          $zip.Dispose()
 
       - name: Build the icon from the logo
         run: node installer/make-icon.js
@@ -50,6 +68,7 @@ jobs:
       - name: Build ServiceDashboard.dmg
         run: |
           ver="${GITHUB_REF_NAME#v}"
+          node -e 'const fs=require("fs"); if(!/^\d+\.\d+\.\d+$/.test(process.argv[1])) process.exit(1); fs.writeFileSync("version.json", JSON.stringify({version:process.argv[1]}));' "$ver"
           bash installer/macos/build-dmg.sh "$ver"
           mkdir -p release-assets
           cp dist/ServiceDashboard.dmg release-assets/

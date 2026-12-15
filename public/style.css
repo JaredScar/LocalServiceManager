@@ -285,6 +285,8 @@ a { color: inherit; }
   background: var(--warn-bg);
   color: var(--warn);
 }
+.banner a { color: inherit; }
+.banner .btn { margin-left: 10px; }
 
 main {
   max-width: 1180px;

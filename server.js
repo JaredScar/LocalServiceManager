@@ -14,6 +14,7 @@ const { createSites } = require('./lib/sites');
 const { buildPorts, buildAttacks, loadCollected, collectorProblem } = require('./lib/security');
 const { createNotify, certBand } = require('./lib/notify');
 const { createPatches, normalizePatchConfig } = require('./lib/patches');
+const { createUpdates, normalizeRepo } = require('./lib/updates');
 
 const CONFIG_PATH = process.env.SVCDASH_CONFIG || path.join(__dirname, 'config.json');
 const PUBLIC_DIR = path.join(__dirname, 'public');
@@ -90,6 +91,10 @@ function loadConfig() {
     caddyLogs: attack.caddyLogs || null,
     notify: { url: notifyUrl, token: String(notify.token || '').trim() },
     patches: normalizePatchConfig(raw.patches),
+    updates: {
+      enabled: !raw.updates || raw.updates.enabled !== false,
+      repo: normalizeRepo(raw.updates && raw.updates.repo),
+    },
   };
 }
 
@@ -551,6 +556,9 @@ function alertSnapshot(status, siteList, security, patchState) {
     }
     snapshot.patches = patchMap;
   }
+  const update = updates.view();
+  snapshot.appVersion = update.version;
+  snapshot.latestRelease = update.latest;
   return snapshot;
 }
 
@@ -559,6 +567,16 @@ const patches = createPatches({
   explicit: config.patches.explicit,
   file: path.join(STATE_DIR, 'patches.json'),
   mock: MOCK,
+  log,
+});
+
+const updates = createUpdates({
+  versionFile: path.join(__dirname, 'version.json'),
+  cacheFile: path.join(STATE_DIR, 'update-check.json'),
+  taskFile: path.join(STATE_DIR, 'updater.json'),
+  repo: config.updates.repo,
+  enabled: config.updates.enabled,
+  applies: config.updates.enabled && IS_WINDOWS && !MOCK && process.env.SVCDASH_SERVICE === '1',
   log,
 });
 
@@ -864,6 +882,10 @@ const server = http.createServer(async (req, res) => {
         if (!isSameOriginRequest(req)) return sendJson(res, 403, { error: 'Request rejected (cross-site check failed).' });
         return sendJson(res, 200, await patches.summary(true));
       }
+      if (p === '/api/updates/check') {
+        if (!isSameOriginRequest(req)) return sendJson(res, 403, { error: 'Request rejected (cross-site check failed).' });
+        return sendJson(res, 200, await updates.check(true));
+      }
       return send(res, 404, 'Not found', 'text/plain; charset=utf-8');
     }
     if (req.method !== 'GET' && req.method !== 'HEAD') {
@@ -875,6 +897,7 @@ const server = http.createServer(async (req, res) => {
     if (p === '/api/sites') return sendJson(res, 200, { generatedAt: new Date().toISOString(), sites: sites.summary() });
     if (p === '/api/security') return sendJson(res, 200, { mock: MOCK, ...(await getSecurity()) });
     if (p === '/api/patches') return sendJson(res, 200, await patches.summary(false));
+    if (p === '/api/updates') return sendJson(res, 200, await updates.check(false));
 
     const m = p.match(/^\/api\/logs\/([A-Za-z0-9_.-]+)\/([a-z0-9]{1,12})$/);
     if (m && LOG_ID_RE.test(m[2])) return await handleLog(res, m[1], m[2], url);
@@ -893,6 +916,7 @@ server.listen(config.port, config.host, () => {
   history.start().catch((e) => log(`History failed to start: ${e.message}`));
   sites.start().catch((e) => log(`Site checks failed to start: ${e.message}`));
   patches.start();
+  updates.start();
   notify.start().catch((e) => log(`Notifications failed to start: ${e.message}`));
 });
 
@@ -900,6 +924,7 @@ function shutdown() {
   history.stop();
   sites.stop();
   patches.stop();
+  updates.stop();
   notify.stop();
   server.close(() => process.exit(0));
   setTimeout(() => process.exit(0), 3000).unref();

@@ -41,6 +41,8 @@ Source: "..\assets\svcdash.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\server.js"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\collect.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\install.ps1"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\update.ps1"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\version.json"; DestDir: "{app}"; Flags: ignoreversion
 Source: "uninstall.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\config.example.json"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\README.md"; DestDir: "{app}"; Flags: ignoreversion

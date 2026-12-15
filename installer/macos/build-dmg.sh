@@ -13,6 +13,9 @@ trap cleanup EXIT
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/app" "$OUT"
 
 cp "$ROOT/server.js" "$ROOT/config.example.json" "$ROOT/README.md" "$APP/Contents/Resources/app/"
+if [ -f "$ROOT/version.json" ]; then
+  cp "$ROOT/version.json" "$APP/Contents/Resources/app/"
+fi
 cp -R "$ROOT/lib" "$ROOT/public" "$APP/Contents/Resources/app/"
 cp "$ROOT/installer/macos/servicedashboard" "$APP/Contents/MacOS/servicedashboard"
 chmod 755 "$APP/Contents/MacOS/servicedashboard"
