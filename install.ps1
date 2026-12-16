@@ -72,6 +72,9 @@ if (Test-Path "$Dir\update.ps1") {
 if (Test-Path "$Dir\lib\apply-config.ps1") {
   icacls "$Dir\lib\apply-config.ps1" /inheritance:r /grant "Administrators:F" "SYSTEM:F" "NT SERVICE\${svc}:R" | Out-Null
 }
+if (Test-Path "$Dir\lib\nssm-manage.ps1") {
+  icacls "$Dir\lib\nssm-manage.ps1" /inheritance:r /grant "Administrators:F" "SYSTEM:F" "NT SERVICE\${svc}:R" | Out-Null
+}
 if (Test-Path "$Dir\version.json") {
   icacls "$Dir\version.json" /inheritance:r /grant "Administrators:F" "SYSTEM:F" "NT SERVICE\${svc}:R" | Out-Null
 }
@@ -181,6 +184,33 @@ if (Test-Path "$Dir\lib\apply-config.ps1") {
     Write-Warning "Could not let the dashboard start the settings task. Saves still apply within a minute. $($_.Exception.Message)"
   }
   "Scheduled task: $taskPath$configName (when settings are saved, as SYSTEM)"
+}
+
+# --- NSSM task (SYSTEM). The dashboard queues a file; this task runs nssm. ---
+if (Test-Path "$Dir\lib\nssm-manage.ps1") {
+  "`n--- NSSM ---"
+  $nssmName = 'svcdash-nssm'
+  $nssmAction = New-ScheduledTaskAction -Execute 'powershell.exe' `
+    -Argument "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$Dir\lib\nssm-manage.ps1`" -Dir `"$Dir`""
+  $nssmEvery = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 1) -RepetitionDuration (New-TimeSpan -Days 3650)
+  $nssmBoot = New-ScheduledTaskTrigger -AtStartup
+  $nssmSettings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes 5) -MultipleInstances IgnoreNew -StartWhenAvailable
+  Register-ScheduledTask -TaskName $nssmName -TaskPath $taskPath -Action $nssmAction -Trigger $nssmEvery, $nssmBoot -Principal $principal -Settings $nssmSettings `
+    -Description 'Service Dashboard: lists NSSM services and applies installs, edits, and start/stop from the NSSM page.' -Force | Out-Null
+  try {
+    $scheduler = New-Object -ComObject Schedule.Service
+    $scheduler.Connect()
+    $folder = $scheduler.GetFolder('\svcdash')
+    $task = $folder.GetTask($nssmName)
+    $sddl = $task.GetSecurityDescriptor(4)
+    if ($sddl -notlike "*$sid*") {
+      $task.SetSecurityDescriptor($sddl.Trim() + "(A;;GRGX;;;$sid)", 4)
+    }
+  } catch {
+    Write-Warning "Could not let the dashboard start the NSSM task. Changes still apply within a minute. $($_.Exception.Message)"
+  }
+  Start-ScheduledTask -TaskPath $taskPath -TaskName $nssmName
+  "Scheduled task: $taskPath$nssmName (when NSSM services are changed, as SYSTEM)"
 }
 
 $out = "$Dir\collected\security.json"

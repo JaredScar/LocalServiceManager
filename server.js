@@ -24,6 +24,13 @@ const {
   readStatus,
   patchProducts,
 } = require('./lib/config-doc');
+const {
+  normalizeNssmAction,
+  assertNotSelf,
+  writeJsonFile,
+  sampleNssmServices,
+  applyPreview,
+} = require('./lib/nssm-doc');
 
 const CONFIG_PATH = process.env.SVCDASH_CONFIG || path.join(__dirname, 'config.json');
 const PUBLIC_DIR = path.join(__dirname, 'public');
@@ -32,7 +39,10 @@ const AUDIT_LOG = process.env.SVCDASH_AUDIT || path.join(__dirname, 'logs', 'aud
 const STATE_DIR = process.env.SVCDASH_STATE || path.join(__dirname, 'state');
 const CONFIG_PENDING = path.join(STATE_DIR, 'config-pending.json');
 const CONFIG_STATUS = path.join(STATE_DIR, 'config-status.json');
+const NSSM_PENDING = path.join(STATE_DIR, 'nssm-pending.json');
+const NSSM_STATUS = path.join(STATE_DIR, 'nssm-status.json');
 const COLLECTED_FILE = process.env.SVCDASH_COLLECTED || path.join(__dirname, 'collected', 'security.json');
+const NSSM_FILE = path.join(path.dirname(COLLECTED_FILE), 'nssm.json');
 const IS_WINDOWS = process.platform === 'win32';
 const MOCK = process.env.SVCDASH_MOCK === '1' || !IS_WINDOWS;
 // The installed service can read config.json and cannot write it. A SYSTEM task applies saves.
@@ -103,6 +113,8 @@ function loadConfig() {
     mariadbLog: attack.mariadbLog || null,
     caddyLogs: attack.caddyLogs || null,
     notify: { url: notifyUrl, token: String(notify.token || '').trim() },
+    self: String(raw.self || 'svcdash'),
+    allowControl: raw.allowControl !== false,
     patches: normalizePatchConfig(raw.patches),
     updates: {
       enabled: !raw.updates || raw.updates.enabled !== false,
@@ -812,6 +824,306 @@ async function handleConfigSave(req, res) {
   }
 }
 
+// ---------- NSSM services ----------
+
+let previewNssm = null;
+let nssmKickAt = 0;
+
+function clipText(value, max) {
+  return String(value == null ? '' : value).replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, '').slice(0, max);
+}
+
+function presentNssmService(raw) {
+  const name = clipText(raw && raw.name, 80);
+  const startup = ['auto', 'delayed', 'manual', 'disabled'].includes(raw && raw.startup) ? raw.startup : 'manual';
+  const environment = Array.isArray(raw && raw.environment) ? raw.environment : [];
+  return {
+    name,
+    displayName: clipText((raw && raw.displayName) || name, 256),
+    description: clipText(raw && raw.description, 1024),
+    state: clipText(raw && raw.state, 40) || 'Unknown',
+    startup,
+    account: clipText(raw && raw.account, 200),
+    application: clipText(raw && raw.application, 260),
+    parameters: clipText(raw && raw.parameters, 4000),
+    directory: clipText(raw && raw.directory, 260),
+    stdout: clipText(raw && raw.stdout, 260),
+    stderr: clipText(raw && raw.stderr, 260),
+    rotateFiles: !raw || raw.rotateFiles !== false,
+    rotateOnline: !raw || raw.rotateOnline !== false,
+    rotateBytes: Math.max(0, Math.min(1073741824, Number(raw && raw.rotateBytes) || 0)),
+    exit: raw && raw.exit === 'Exit' ? 'Exit' : 'Restart',
+    restartDelay: Math.max(0, Math.min(3600000, Number(raw && raw.restartDelay) || 0)),
+    throttle: Math.max(0, Math.min(600000, Number(raw && raw.throttle) || 0)),
+    environment: environment.map((line) => clipText(line, 1100)).filter(Boolean).slice(0, 40),
+    self: name.toLowerCase() === String(config.self || 'svcdash').toLowerCase(),
+  };
+}
+
+function readNssmInventory() {
+  try {
+    const data = JSON.parse(fs.readFileSync(NSSM_FILE, 'utf8').replace(/^\uFEFF/, ''));
+    const services = Array.isArray(data.services) ? data.services : (data.services ? [data.services] : []);
+    return {
+      generatedAt: data.generatedAt || null,
+      error: data.error ? clipText(data.error, 300) : null,
+      services: services.slice(0, 200).map(presentNssmService),
+    };
+  } catch {
+    return { generatedAt: null, error: null, services: [] };
+  }
+}
+
+function readNssmStatus() {
+  try {
+    const data = JSON.parse(fs.readFileSync(NSSM_STATUS, 'utf8').replace(/^\uFEFF/, ''));
+    let phase = String(data && data.phase || '');
+    if (!['pending', 'applying', 'applied', 'failed'].includes(phase)) phase = 'idle';
+    const at = data && data.at ? String(data.at) : null;
+    const age = at ? Date.now() - Date.parse(at) : Infinity;
+    let error = data && data.error ? clipText(data.error, 300) : null;
+    if ((phase === 'pending' || phase === 'applying') && age > 10 * 60 * 1000) {
+      phase = 'failed';
+      error = error || 'The last change did not finish.';
+    }
+    return {
+      phase,
+      error,
+      at,
+      action: data && data.action ? String(data.action) : null,
+      name: data && data.name ? String(data.name) : null,
+    };
+  } catch {
+    return { phase: 'idle', error: null, at: null, action: null, name: null };
+  }
+}
+
+function nssmPayload(services, extra) {
+  const status = extra.status || { phase: 'idle', error: null, action: null, name: null };
+  return {
+    generatedAt: extra.generatedAt || null,
+    error: extra.error || null,
+    mode: extra.mode,
+    phase: status.phase,
+    statusError: status.error,
+    action: status.action,
+    pendingName: status.name,
+    canControl: config.allowControl !== false,
+    self: config.self,
+    services,
+    message: extra.message || null,
+  };
+}
+
+function mockNssmServices() {
+  if (!previewNssm) previewNssm = sampleNssmServices(config.self);
+  return previewNssm;
+}
+
+function kickNssmTask(force) {
+  const now = Date.now();
+  if (!force && now - nssmKickAt < 20000) return;
+  nssmKickAt = now;
+  execFile('schtasks.exe', ['/Run', '/TN', '\\svcdash\\svcdash-nssm'], { windowsHide: true }, () => {});
+}
+
+function runNssmScript(extraArgs) {
+  return new Promise((resolve, reject) => {
+    execFile(
+      'powershell.exe',
+      [
+        '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+        '-File', path.join(__dirname, 'lib', 'nssm-manage.ps1'),
+        '-Dir', __dirname,
+        ...extraArgs,
+      ],
+      { timeout: 90000, maxBuffer: 1024 * 1024, windowsHide: true },
+      (err, stdout, stderr) => {
+        if (!err) return resolve();
+        const status = readNssmStatus();
+        const message = status.phase === 'failed' && status.error
+          ? status.error
+          : String(stderr || stdout || err.message).replace(/\s+/g, ' ').trim().slice(0, 400);
+        const error = new Error(message || 'NSSM change failed');
+        error.status = /administrator|access is denied/i.test(error.message) ? 403 : 500;
+        reject(error);
+      }
+    );
+  });
+}
+
+function nssmMessage(action, mode) {
+  if (mode === 'preview') return 'Applied in this preview. A Windows install does this with NSSM.';
+  if (mode === 'direct') {
+    if (action === 'edit' || action === 'install') {
+      return 'Applied. Restart the service for program, argument, directory, and environment changes to take effect.';
+    }
+    return 'Applied.';
+  }
+  if (action === 'start') return 'Windows will start it in a moment.';
+  if (action === 'stop') return 'Windows will stop it in a moment.';
+  if (action === 'restart') return 'Windows will restart it in a moment.';
+  if (action === 'remove') return 'Windows will remove it in a moment.';
+  if (action === 'install') return 'Windows will install it in a moment. It stays stopped until you start it, and it runs as LocalSystem.';
+  if (action === 'edit') return 'Windows will save it in a moment. Restart the service for program, argument, directory, and environment changes to take effect.';
+  return 'Windows will refresh the list in a moment.';
+}
+
+async function handleNssmGet(res) {
+  if (MOCK) {
+    return sendJson(res, 200, nssmPayload(mockNssmServices().map(presentNssmService), {
+      mode: 'preview',
+      generatedAt: new Date().toISOString(),
+    }));
+  }
+  if (SERVICE_MODE) {
+    const inventory = readNssmInventory();
+    const stale = !inventory.generatedAt || Date.now() - Date.parse(inventory.generatedAt) > 60000;
+    if (stale) kickNssmTask(false);
+    return sendJson(res, 200, nssmPayload(inventory.services, {
+      mode: 'service',
+      generatedAt: inventory.generatedAt,
+      error: inventory.error,
+      status: readNssmStatus(),
+    }));
+  }
+  let inventory = readNssmInventory();
+  const age = inventory.generatedAt ? Date.now() - Date.parse(inventory.generatedAt) : Infinity;
+  if (age > 15000) {
+    try {
+      await runNssmScript(['-Inventory']);
+      inventory = readNssmInventory();
+    } catch (e) {
+      inventory = { ...inventory, error: e.message };
+    }
+  }
+  return sendJson(res, 200, nssmPayload(inventory.services, {
+    mode: 'direct',
+    generatedAt: inventory.generatedAt,
+    error: inventory.error,
+    status: readNssmStatus(),
+  }));
+}
+
+async function handleNssmPost(req, res) {
+  if (!isSameOriginRequest(req)) return sendJson(res, 403, { error: 'Request rejected (cross-site check failed).' });
+  let body;
+  try {
+    body = await readJsonBody(req, 32 * 1024);
+  } catch (e) {
+    return sendJson(res, 400, { error: e.message });
+  }
+  let doc;
+  try {
+    doc = normalizeNssmAction(body);
+    assertNotSelf(doc, config.self);
+  } catch (e) {
+    return sendJson(res, e.status || 400, { error: e.message });
+  }
+  if (doc.action !== 'refresh' && config.allowControl === false) {
+    return sendJson(res, 403, { error: 'Control is turned off in config.json.' });
+  }
+
+  const who = clientInfo(req);
+  if (MOCK) {
+    try {
+      previewNssm = applyPreview(mockNssmServices(), doc, config.self);
+    } catch (e) {
+      return sendJson(res, e.status || 400, { error: e.message });
+    }
+    await audit({
+      action: 'nssm', nssm: doc.action, service: doc.name || null, ok: true, mode: 'preview', ip: who.ip, user: who.user,
+    });
+    return sendJson(res, 200, nssmPayload(previewNssm.map(presentNssmService), {
+      mode: 'preview',
+      generatedAt: new Date().toISOString(),
+      message: nssmMessage(doc.action, 'preview'),
+    }));
+  }
+
+  const status = readNssmStatus();
+  if (doc.action !== 'refresh' && (status.phase === 'pending' || status.phase === 'applying')) {
+    return sendJson(res, 409, { error: 'Another NSSM change is still being applied.' });
+  }
+
+  if (doc.action === 'refresh') {
+    if (SERVICE_MODE) {
+      const inventory = readNssmInventory();
+      sendJson(res, 200, nssmPayload(inventory.services, {
+        mode: 'service',
+        generatedAt: inventory.generatedAt,
+        error: inventory.error,
+        status: readNssmStatus(),
+        message: nssmMessage('refresh', 'service'),
+      }));
+      kickNssmTask(true);
+      return;
+    }
+    try {
+      await runNssmScript(['-Inventory']);
+    } catch (e) {
+      return sendJson(res, e.status || 500, { error: e.message });
+    }
+    const inventory = readNssmInventory();
+    return sendJson(res, 200, nssmPayload(inventory.services, {
+      mode: 'direct',
+      generatedAt: inventory.generatedAt,
+      error: inventory.error,
+      status: readNssmStatus(),
+      message: 'Refreshed.',
+    }));
+  }
+
+  let queued;
+  try {
+    writeJsonFile(NSSM_PENDING, doc);
+    writeJsonFile(NSSM_STATUS, {
+      phase: 'pending',
+      action: doc.action,
+      name: doc.name,
+      at: new Date().toISOString(),
+      error: null,
+    });
+    queued = fs.readFileSync(NSSM_PENDING);
+  } catch (e) {
+    return sendJson(res, 500, { error: e.message || 'Could not queue the change' });
+  }
+
+  const mode = SERVICE_MODE ? 'service' : 'direct';
+  if (SERVICE_MODE) {
+    await audit({ action: 'nssm', nssm: doc.action, service: doc.name, ok: true, mode, ip: who.ip, user: who.user });
+    sendJson(res, 200, nssmPayload(readNssmInventory().services, {
+      mode,
+      generatedAt: readNssmInventory().generatedAt,
+      status: readNssmStatus(),
+      message: nssmMessage(doc.action, mode),
+    }));
+    kickNssmTask(true);
+    return;
+  }
+
+  try {
+    await runNssmScript([]);
+  } catch (e) {
+    try {
+      if (fs.existsSync(NSSM_PENDING) && fs.readFileSync(NSSM_PENDING).equals(queued)) fs.unlinkSync(NSSM_PENDING);
+    } catch { /* the script already moved the file */ }
+    await audit({
+      action: 'nssm', nssm: doc.action, service: doc.name, ok: false, mode, error: e.message, ip: who.ip, user: who.user,
+    });
+    return sendJson(res, e.status || 500, { error: e.message });
+  }
+  await audit({ action: 'nssm', nssm: doc.action, service: doc.name, ok: true, mode, ip: who.ip, user: who.user });
+  const inventory = readNssmInventory();
+  return sendJson(res, 200, nssmPayload(inventory.services, {
+    mode,
+    generatedAt: inventory.generatedAt,
+    error: inventory.error,
+    status: readNssmStatus(),
+    message: nssmMessage(doc.action, mode),
+  }));
+}
+
 const STATIC = {
   '/': ['index.html', 'text/html; charset=utf-8'],
   '/index.html': ['index.html', 'text/html; charset=utf-8'],
@@ -821,6 +1133,7 @@ const STATIC = {
   '/charts.js': ['charts.js', 'text/javascript; charset=utf-8'],
   '/pages.js': ['pages.js', 'text/javascript; charset=utf-8'],
   '/settings.js': ['settings.js', 'text/javascript; charset=utf-8'],
+  '/nssm.js': ['nssm.js', 'text/javascript; charset=utf-8'],
   '/logo.png': ['logo.png', 'image/png'],
   '/manifest.webmanifest': ['manifest.webmanifest', 'application/manifest+json'],
 };
@@ -973,6 +1286,7 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 200, await updates.check(true));
       }
       if (p === '/api/config') return await handleConfigSave(req, res);
+      if (p === '/api/nssm') return await handleNssmPost(req, res);
       return send(res, 404, 'Not found', 'text/plain; charset=utf-8');
     }
     if (req.method !== 'GET' && req.method !== 'HEAD') {
@@ -986,6 +1300,7 @@ const server = http.createServer(async (req, res) => {
     if (p === '/api/patches') return sendJson(res, 200, await patches.summary(false));
     if (p === '/api/updates') return sendJson(res, 200, await updates.check(false));
     if (p === '/api/config') return handleConfigGet(res);
+    if (p === '/api/nssm') return await handleNssmGet(res);
 
     const m = p.match(/^\/api\/logs\/([A-Za-z0-9_.-]+)\/([a-z0-9]{1,12})$/);
     if (m && LOG_ID_RE.test(m[2])) return await handleLog(res, m[1], m[2], url);

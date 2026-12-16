@@ -290,7 +290,11 @@ a { color: inherit; }
 
 .settings-stack { display: flex; flex-direction: column; gap: 14px; }
 .settings-stack .card + .card { margin: 0; }
-#settings-note { margin: -8px 0 14px; }
+#settings-note, #nssm-note { margin: -8px 0 14px; }
+#nssm-search { margin-bottom: 10px; }
+#nssm-form { margin-top: 16px; }
+#nssm-form .form-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+#nssm-detail .detail-actions { flex-wrap: wrap; justify-content: flex-end; }
 .form-error { color: var(--bad); margin: -8px 0 14px; }
 .field { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
 .field > span { font-size: 12.5px; color: var(--muted); }

@@ -20,6 +20,7 @@
     <nav class="nav" aria-label="Pages">
       <a href="#/overview" data-nav="overview">Overview</a>
       <a href="#/services" data-nav="services">Services <span id="nav-services-badge" class="nav-badge" hidden></span></a>
+      <a href="#/nssm" data-nav="nssm">NSSM</a>
       <a href="#/history" data-nav="history">History</a>
       <a href="#/sites" data-nav="sites">Sites <span id="nav-sites-badge" class="nav-badge" hidden></span></a>
       <a href="#/patches" data-nav="patches">Patches <span id="nav-patches-badge" class="nav-badge" hidden></span></a>
@@ -288,6 +289,38 @@
       </section>
     </div>
 
+    <!-- NSSM -->
+    <div id="page-nssm" data-page="nssm" hidden>
+      <div class="page-intro row">
+        <div>
+          <p class="eyebrow">NSSM</p>
+          <h2>Services run by NSSM</h2>
+          <p id="nssm-lead" class="lede">Programs Windows starts through NSSM.</p>
+        </div>
+        <button id="nssm-install" type="button" class="btn btn-primary">Install service</button>
+      </div>
+      <p id="nssm-note" class="muted" hidden></p>
+      <div class="svc-layout">
+        <aside class="card svc-list-card">
+          <input id="nssm-search" type="search" placeholder="Search NSSM services" autocomplete="off" spellcheck="false">
+          <div id="nssm-list" class="svc-list" aria-label="NSSM services"></div>
+        </aside>
+        <section id="nssm-detail" class="card svc-detail" hidden aria-label="NSSM service">
+          <div class="detail-top">
+            <div>
+              <div class="detail-title">
+                <h2 id="nssm-title"></h2>
+                <span id="nssm-state" class="pill dim" hidden></span>
+              </div>
+              <p id="nssm-meta" class="muted"></p>
+            </div>
+            <div id="nssm-actions" class="detail-actions"></div>
+          </div>
+          <div id="nssm-form"></div>
+        </section>
+      </div>
+    </div>
+
     <!-- Settings -->
     <div id="page-settings" data-page="settings" hidden>
       <div class="page-intro row">
@@ -324,6 +357,7 @@
   <script src="/charts.js"></script>
   <script src="/app.js"></script>
   <script src="/settings.js"></script>
+  <script src="/nssm.js"></script>
   <script src="/pages.js"></script>
 </body>
 </html>

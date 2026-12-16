@@ -7,6 +7,7 @@
 A small web dashboard for a Windows server. Node.js only, no npm packages.
 
 - **Services:** status, CPU, memory, disk, uptime, pending Windows updates, start/stop/restart, and a live log viewer. A badge on the tab counts services that are stopped or not installed.
+- **NSSM:** services Windows starts through NSSM. Change the program, arguments, directory, logs, and startup, or install and remove a service.
 - **History:** server CPU, memory and disk, plus CPU and memory per service, sampled every minute and kept for 24 hours.
 - **Sites:** each URL in the config, checked every minute, with status, response time, uptime and certificate expiry. A badge counts sites that are down or have a certificate inside 14 days.
 - **Security:** which ports are reachable from the internet and why, plus a 24-hour attack summary (failed Windows/RDP logins, MariaDB login attempts, web scanners). The page warns when the collector has stopped writing.
@@ -74,6 +75,7 @@ Loopback listeners stay out of the ports table, and the note under the filters s
 | `collect.ps1` | Collector that runs as SYSTEM every 2 minutes (see below). |
 | `update.ps1` | Installs a newer GitHub release. The Windows setup registers it as a scheduled task. |
 | `lib/apply-config.ps1` | Applies settings saved in the dashboard. The Windows setup registers it as a scheduled task. |
+| `lib/nssm-manage.ps1` | Lists NSSM services and applies changes from the NSSM page. The Windows setup registers it as a scheduled task. |
 | `version.json` | The version this copy was built from. A release replaces it with the tag. |
 | `setup.ps1` | Downloads a GitHub release and installs or updates the server. |
 | `install.ps1` | Registers the service, permissions, the collector, and the updater. The Windows setup program runs this. |
@@ -166,6 +168,14 @@ The service you select has **Start**, **Stop**, and **Restart**, all behind a co
 - `"allowControl": false` makes the whole dashboard read-only.
 - The dashboard can't restart itself from the Services page; use `Restart-Service svcdash`. Saving settings on a Windows install does restart it, because that runs `install.ps1`.
 - Every action is logged to `logs/audit.log`, viewable from the Service Dashboard card.
+
+## NSSM services
+
+**NSSM** lists Windows services whose program is [nssm](https://nssm.cc/). Open one to see its program, arguments, directory, logs, startup, and what happens when the program exits. Start, stop, restart, save, install, and remove are confirmed on the page.
+
+On a Windows install, the dashboard service queues the change and the scheduled task **`\svcdash\svcdash-nssm`** runs `nssm` as SYSTEM. The dashboard's own service is listed and cannot be changed here. A new service runs as LocalSystem and stays stopped until you start it. Restart a service after changing its program, arguments, directory, or environment.
+
+An install that updates itself gets this task the next time it installs a release containing `lib/nssm-manage.ps1`. Until `install.ps1` has registered the task, the page can show the list only after that script has run. A copy started with `node server.js` on Windows applies the change itself and needs to be an administrator. The Mac app shows sample services and does not change Windows. Keep this page on localhost or behind the existing login: it can install a service that runs as LocalSystem.
 
 ## Remote access through Caddy (optional)
 
