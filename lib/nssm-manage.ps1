@@ -5,23 +5,14 @@
 
 param(
   [string]$Dir = 'C:\apps\svcdash',
-  [switch]$Inventory
+  [switch]$Inventory,
+  [switch]$SelfTest
 )
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
-$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
-$principal = New-Object Security.Principal.WindowsPrincipal($identity)
-$isSystem = $identity.User.Value -eq 'S-1-5-18'
-$isAdmin = $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-if (-not $isSystem -and -not $isAdmin) {
-  throw 'Run this script as administrator.'
-}
-
 $script:NssmExe = ''
-$found = Get-Command nssm -ErrorAction SilentlyContinue
-if ($found) { $script:NssmExe = $found.Source }
 
 function Write-Log($text) {
   $line = '{0} {1}' -f (Get-Date).ToUniversalTime().ToString('o'), $text
@@ -55,12 +46,79 @@ function Write-Status($phase, $action, $name, $errorText) {
 }
 
 function Get-NodePath {
-  if ($script:NssmExe) {
-    $app = & $script:NssmExe get $script:ServiceName Application 2>$null | Out-String
-    $app = ([string]$app).Trim()
-    if ($app -and (Test-Path -LiteralPath $app)) { return $app }
+  $reg = "HKLM:\SYSTEM\CurrentControlSet\Services\$script:ServiceName\Parameters"
+  try {
+    $app = (Get-ItemProperty -LiteralPath $reg -Name Application -ErrorAction Stop).Application
+    if ($app) {
+      $app = [Environment]::ExpandEnvironmentVariables(([string]$app).Trim().Trim('"'))
+      if ($app -and (Test-Path -LiteralPath $app)) { return $app }
+    }
+  } catch {
+    Write-Log "Could not read the dashboard program: $($_.Exception.Message)"
   }
-  return 'C:\Program Files\nodejs\node.exe'
+  $fallback = 'C:\Program Files\nodejs\node.exe'
+  if (Test-Path -LiteralPath $fallback) { return $fallback }
+  $node = Get-Command node.exe -ErrorAction SilentlyContinue
+  if ($node -and $node.Source) { return $node.Source }
+  return $fallback
+}
+
+function Get-ServiceExecutable([string]$PathName) {
+  if (-not $PathName) { return '' }
+  $text = $PathName.Trim()
+  if ($text.StartsWith('"')) {
+    $end = $text.IndexOf('"', 1)
+    if ($end -gt 1) { return $text.Substring(1, $end - 1) }
+    return ''
+  }
+  $match = [regex]::Match($text, '(?i)^(.+?\.exe)(?:\s|$)')
+  if ($match.Success) { return $match.Groups[1].Value }
+  return ''
+}
+
+function Test-NssmFileName([string]$Exe) {
+  return [System.IO.Path]::GetFileName($Exe) -match '^(?i)nssm(?:64)?\.exe$'
+}
+
+function Test-NssmExecutable([string]$PathName) {
+  $exe = Get-ServiceExecutable $PathName
+  if (-not $exe) { return $false }
+  return Test-NssmFileName $exe
+}
+
+function Add-NssmCandidate($list, [string]$Path) {
+  if (-not $Path) { return }
+  if ($list.Contains($Path)) { return }
+  [void]$list.Add($Path)
+}
+
+function Find-NssmExe($services) {
+  $candidates = New-Object System.Collections.Generic.List[string]
+  foreach ($svc in @($services)) {
+    if (-not $svc) { continue }
+    $exe = Get-ServiceExecutable ([string]$svc.PathName)
+    if ($exe -and (Test-NssmFileName $exe)) { Add-NssmCandidate $candidates $exe }
+  }
+  $cmd = Get-Command nssm.exe -ErrorAction SilentlyContinue
+  if (-not $cmd) { $cmd = Get-Command nssm -ErrorAction SilentlyContinue }
+  if ($cmd -and $cmd.Source -and ([string]$cmd.Source -match '(?i)\.exe$')) { Add-NssmCandidate $candidates ([string]$cmd.Source) }
+  $roots = @(
+    "$env:ProgramFiles\nssm",
+    "${env:ProgramFiles(x86)}\nssm",
+    'C:\nssm',
+    'C:\tools\nssm',
+    'C:\ProgramData\chocolatey\lib\NSSM\tools',
+    'C:\ProgramData\chocolatey\bin'
+  )
+  foreach ($root in $roots) {
+    foreach ($rel in @('win64\nssm.exe', 'win32\nssm.exe', 'nssm.exe')) {
+      Add-NssmCandidate $candidates (Join-Path $root $rel)
+    }
+  }
+  foreach ($path in $candidates) {
+    if ($path -and (Test-Path -LiteralPath $path)) { return (Resolve-Path -LiteralPath $path).Path }
+  }
+  return ''
 }
 
 function Format-Arguments([string[]]$ArgumentList) {
@@ -110,24 +168,24 @@ function To-DisplayPath([string]$Value) {
   return $Value.Replace('\', '/')
 }
 
-function Get-NssmText([string]$Name, [string]$Parameter, [string]$Sub) {
-  $previous = $ErrorActionPreference
-  $ErrorActionPreference = 'Continue'
-  try {
-    if ($Sub) { $text = & $script:NssmExe get $Name $Parameter $Sub 2>$null | Out-String }
-    else { $text = & $script:NssmExe get $Name $Parameter 2>$null | Out-String }
-    if ($LASTEXITCODE -ne 0) { return '' }
-    return ([string]$text).Trim()
-  } catch {
-    return ''
-  } finally {
-    $ErrorActionPreference = $previous
-  }
-}
-
 function Invoke-Nssm([string]$Label, [string[]]$NssmArgs) {
-  & $script:NssmExe @NssmArgs
-  if ($LASTEXITCODE -ne 0) { throw "nssm could not $Label (exit $LASTEXITCODE)." }
+  if (-not $script:NssmExe) { throw 'nssm.exe was not found.' }
+  $outFile = Join-Path $env:TEMP ("svcdash-nssm-cmd-out-" + [guid]::NewGuid().ToString('n'))
+  $errFile = Join-Path $env:TEMP ("svcdash-nssm-cmd-err-" + [guid]::NewGuid().ToString('n'))
+  try {
+    $proc = Start-Process -FilePath $script:NssmExe -ArgumentList (Format-Arguments $NssmArgs) -Wait -PassThru -WindowStyle Hidden `
+      -RedirectStandardOutput $outFile -RedirectStandardError $errFile
+    if ($proc.ExitCode -eq 0) { return }
+    $detail = ''
+    if (Test-Path -LiteralPath $errFile) { $detail = [string](Get-Content -LiteralPath $errFile -Raw) }
+    if (-not $detail.Trim() -and (Test-Path -LiteralPath $outFile)) { $detail = [string](Get-Content -LiteralPath $outFile -Raw) }
+    $detail = ($detail -replace '\s+', ' ').Trim()
+    if ($detail.Length -gt 240) { $detail = $detail.Substring(0, 240) }
+    if ($detail) { throw "nssm could not $Label (exit $($proc.ExitCode)). $detail" }
+    throw "nssm could not $Label (exit $($proc.ExitCode))."
+  } finally {
+    Remove-Item -LiteralPath $outFile, $errFile -Force -ErrorAction SilentlyContinue
+  }
 }
 
 function Set-OrReset([string]$Name, [string]$Parameter, [string]$Value) {
@@ -138,17 +196,37 @@ function Set-OrReset([string]$Name, [string]$Parameter, [string]$Value) {
   }
 }
 
-function Convert-Startup([string]$Value, $service) {
-  switch (($Value | Out-String).Trim()) {
-    'SERVICE_AUTO_START' { return 'auto' }
-    'SERVICE_DELAYED_AUTO_START' { return 'delayed' }
-    'SERVICE_DEMAND_START' { return 'manual' }
-    'SERVICE_DISABLED' { return 'disabled' }
-  }
+function Convert-Startup($service) {
   if ($service.StartMode -eq 'Disabled') { return 'disabled' }
   if ($service.StartMode -eq 'Manual') { return 'manual' }
   if ($service.DelayedAutoStart) { return 'delayed' }
   return 'auto'
+}
+
+function Get-RegDword($props, [string]$Name) {
+  if (-not $props -or -not $props.PSObject.Properties[$Name]) { return $null }
+  $value = $props.$Name
+  if ($null -eq $value -or $value -is [string]) { return $null }
+  return [uint32]$value
+}
+
+function Get-RegText($props, [string]$Name) {
+  if (-not $props -or -not $props.PSObject.Properties[$Name]) { return '' }
+  $value = $props.$Name
+  if ($null -eq $value) { return '' }
+  return [Environment]::ExpandEnvironmentVariables(([string]$value).Trim().Trim('"'))
+}
+
+function Get-RotateBytes($props) {
+  $low = Get-RegDword $props 'AppRotateBytes'
+  $high = Get-RegDword $props 'AppRotateBytesHigh'
+  if ($null -eq $low -and $null -eq $high) { return 0 }
+  if ($null -eq $low) { $low = [uint32]0 }
+  if ($null -eq $high) { $high = [uint32]0 }
+  $bytes = ([int64]$high * 4294967296) + [int64]$low
+  if ($bytes -lt 0) { return 0 }
+  if ($bytes -gt 1099511627776) { return 1099511627776 }
+  return $bytes
 }
 
 function Get-SelfName {
@@ -164,7 +242,7 @@ function Get-SelfName {
 function Test-NssmService([string]$Name) {
   $svc = Get-CimInstance Win32_Service -Filter ("Name='{0}'" -f $Name.Replace("'", "''"))
   if (-not $svc) { return $false }
-  return ([string]$svc.PathName -match '(?i)(?:^|[\s"\\/])nssm\.exe(?:$|[\s"])')
+  return (Test-NssmExecutable ([string]$svc.PathName))
 }
 
 function Set-ServiceSettings([string]$Name, $spec) {
@@ -187,7 +265,7 @@ function Set-ServiceSettings([string]$Name, $spec) {
   Invoke-Nssm 'set online rotation' @('set', $Name, 'AppRotateOnline', ($(if ($spec.rotateOnline) { '1' } else { '0' })))
   Invoke-Nssm 'set the rotate size' @('set', $Name, 'AppRotateBytes', ([string][int64]$spec.rotateBytes))
   $exit = [string]$spec.exit
-  if ($exit -ne 'Restart' -and $exit -ne 'Exit') { throw 'Exit action was not recognized.' }
+  if ($exit -ne 'Restart' -and $exit -ne 'Exit' -and $exit -ne 'Ignore' -and $exit -ne 'Suicide') { throw 'Exit action was not recognized.' }
   Invoke-Nssm 'set the exit action' @('set', $Name, 'AppExit', 'Default', $exit)
   Invoke-Nssm 'set the restart delay' @('set', $Name, 'AppRestartDelay', ([string][int64]$spec.restartDelay))
   Invoke-Nssm 'set the restart throttle' @('set', $Name, 'AppThrottle', ([string][int64]$spec.throttle))
@@ -200,63 +278,96 @@ function Set-ServiceSettings([string]$Name, $spec) {
   }
 }
 
+function Read-ServiceSettings([string]$Name) {
+  $blank = @{
+    application = ''; parameters = ''; directory = ''; stdout = ''; stderr = ''
+    rotateFiles = $false; rotateOnline = $false; rotateBytes = 0
+    exit = 'Restart'; restartDelay = 0; throttle = 1500; environment = @()
+  }
+  $key = "HKLM:\SYSTEM\CurrentControlSet\Services\$Name\Parameters"
+  if (-not (Test-Path -LiteralPath $key)) { return $blank }
+  $props = Get-ItemProperty -LiteralPath $key
+  $envLines = @()
+  if ($props.PSObject.Properties['AppEnvironmentExtra'] -and $props.AppEnvironmentExtra) {
+    $envLines = @($props.AppEnvironmentExtra | ForEach-Object { "$_".Trim() } | Where-Object { $_ -match '^[A-Za-z_][A-Za-z0-9_]*=' })
+  }
+  $exit = 'Restart'
+  $exitKey = Join-Path $key 'AppExit'
+  if (Test-Path -LiteralPath $exitKey) {
+    $rawExit = [string](Get-Item -LiteralPath $exitKey).GetValue('')
+    if ($rawExit -eq 'Exit' -or $rawExit -eq 'Ignore' -or $rawExit -eq 'Suicide' -or $rawExit -eq 'Restart') { $exit = $rawExit }
+  }
+  $delay = Get-RegDword $props 'AppRestartDelay'
+  $throttle = Get-RegDword $props 'AppThrottle'
+  $rotate = Get-RegDword $props 'AppRotateFiles'
+  $online = Get-RegDword $props 'AppRotateOnline'
+  return @{
+    application  = (To-DisplayPath (Get-RegText $props 'Application'))
+    parameters   = ((Get-RegText $props 'AppParameters') -replace '\r?\n', ' ').Trim()
+    directory    = (To-DisplayPath (Get-RegText $props 'AppDirectory'))
+    stdout       = (To-DisplayPath (Get-RegText $props 'AppStdout'))
+    stderr       = (To-DisplayPath (Get-RegText $props 'AppStderr'))
+    rotateFiles  = ($null -ne $rotate -and $rotate -ne 0)
+    rotateOnline = ($null -ne $online -and $online -ne 0)
+    rotateBytes  = (Get-RotateBytes $props)
+    exit         = $exit
+    restartDelay = $(if ($null -eq $delay) { 0 } else { [int64]$delay })
+    throttle     = $(if ($null -eq $throttle) { 1500 } else { [int64]$throttle })
+    environment  = @($envLines)
+  }
+}
+
 function Write-Inventory([string]$errorText) {
   $services = New-Object System.Collections.ArrayList
   $self = Get-SelfName
-  if ($script:NssmExe) {
-    $foundServices = @(Get-CimInstance Win32_Service | Where-Object {
-      $_.PathName -and ([string]$_.PathName -match '(?i)(?:^|[\s"\\/])nssm\.exe(?:$|[\s"])')
-    })
-    foreach ($svc in $foundServices) {
-      $name = [string]$svc.Name
-      $envRaw = Get-NssmText $name 'AppEnvironmentExtra'
-      $envLines = @()
-      if ($envRaw) {
-        $envLines = @($envRaw -split '\r?\n' | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '^[A-Za-z_][A-Za-z0-9_]*=' })
+  $foundServices = @(Get-CimInstance Win32_Service | Where-Object { Test-NssmExecutable ([string]$_.PathName) })
+  if (-not $script:NssmExe) { $script:NssmExe = Find-NssmExe $foundServices }
+  if (-not $script:NssmExe -and -not $errorText) {
+    $errorText = 'nssm.exe was not found. The list is from Windows, and changes apply once nssm.exe is available.'
+  }
+  foreach ($svc in $foundServices) {
+    $name = [string]$svc.Name
+    $settings = $null
+    try {
+      $settings = Read-ServiceSettings $name
+    } catch {
+      Write-Log "Could not read ${name}: $($_.Exception.Message)"
+      $settings = @{
+        application = ''; parameters = ''; directory = ''; stdout = ''; stderr = ''
+        rotateFiles = $false; rotateOnline = $false; rotateBytes = 0
+        exit = 'Restart'; restartDelay = 0; throttle = 1500; environment = @()
       }
-      $exit = Get-NssmText $name 'AppExit' 'Default'
-      if ($exit -ne 'Exit') { $exit = 'Restart' }
-      $bytesText = Get-NssmText $name 'AppRotateBytes'
-      $bytes = 0
-      if ($bytesText -match '^\d+$') { $bytes = [int64]$bytesText }
-      $delayText = Get-NssmText $name 'AppRestartDelay'
-      $delay = 0
-      if ($delayText -match '^\d+$') { $delay = [int64]$delayText }
-      $throttleText = Get-NssmText $name 'AppThrottle'
-      $throttle = 1500
-      if ($throttleText -match '^\d+$') { $throttle = [int64]$throttleText }
-      $item = @{
-        name          = $name
-        displayName   = [string]$svc.DisplayName
-        description   = ([string](Get-NssmText $name 'Description'))
-        state         = [string]$svc.State
-        startup       = (Convert-Startup (Get-NssmText $name 'Start') $svc)
-        account       = [string]$svc.StartName
-        application   = (To-DisplayPath (Get-NssmText $name 'Application'))
-        parameters    = (Get-NssmText $name 'AppParameters')
-        directory     = (To-DisplayPath (Get-NssmText $name 'AppDirectory'))
-        stdout        = (To-DisplayPath (Get-NssmText $name 'AppStdout'))
-        stderr        = (To-DisplayPath (Get-NssmText $name 'AppStderr'))
-        rotateFiles   = ((Get-NssmText $name 'AppRotateFiles') -eq '1')
-        rotateOnline  = ((Get-NssmText $name 'AppRotateOnline') -ne '0')
-        rotateBytes   = $bytes
-        exit          = $exit
-        restartDelay  = $delay
-        throttle      = $throttle
-        environment   = @($envLines)
-        self          = ($name -eq $self)
-      }
-      if ($item.description.Length -gt 1024) { $item.description = $item.description.Substring(0, 1024) }
-      if ($item.parameters.Length -gt 4000) { $item.parameters = $item.parameters.Substring(0, 4000) }
-      [void]$services.Add($item)
     }
-  } elseif (-not $errorText) {
-    $errorText = 'nssm is not on PATH.'
+    $description = (([string]$svc.Description) -replace '\s+', ' ').Trim()
+    $item = @{
+      name          = $name
+      displayName   = [string]$svc.DisplayName
+      description   = $description
+      state         = [string]$svc.State
+      startup       = (Convert-Startup $svc)
+      account       = [string]$svc.StartName
+      application   = $settings.application
+      parameters    = $settings.parameters
+      directory     = $settings.directory
+      stdout        = $settings.stdout
+      stderr        = $settings.stderr
+      rotateFiles   = [bool]$settings.rotateFiles
+      rotateOnline  = [bool]$settings.rotateOnline
+      rotateBytes   = $settings.rotateBytes
+      exit          = $settings.exit
+      restartDelay  = $settings.restartDelay
+      throttle      = $settings.throttle
+      environment   = @($settings.environment)
+      self          = ($name -eq $self)
+    }
+    if ($item.description.Length -gt 1024) { $item.description = $item.description.Substring(0, 1024) }
+    if ($item.parameters.Length -gt 4000) { $item.parameters = $item.parameters.Substring(0, 4000) }
+    [void]$services.Add($item)
   }
 
   $payload = @{
     generatedAt = (Get-Date).ToUniversalTime().ToString('o')
-    error       = $errorText
+    error       = $(if ($errorText) { $errorText } else { $null })
     services    = @($services.ToArray())
   }
   Add-Type -AssemblyName System.Web.Extensions
@@ -292,7 +403,7 @@ function Apply-Pending {
     $name = [string]$doc.name
     $self = Get-SelfName
     if ($name -and ($name -eq $self)) { throw 'The dashboard service cannot be changed from this page.' }
-    if (-not $script:NssmExe) { throw 'nssm is not on PATH.' }
+    if (-not $script:NssmExe) { throw 'nssm.exe was not found.' }
     Write-Log "Applying $action $name"
     Write-Status 'applying' $action $name $null
     if ($action -eq 'install') {
@@ -301,7 +412,7 @@ function Apply-Pending {
       try {
         Set-ServiceSettings $name $doc.spec
       } catch {
-        & $script:NssmExe remove $name confirm | Out-Null
+        try { Invoke-Nssm 'remove the new service' @('remove', $name, 'confirm') } catch { Write-Log $_.Exception.Message }
         throw
       }
     } else {
@@ -332,7 +443,43 @@ function Apply-Pending {
   }
 }
 
+function Invoke-SelfTest {
+  function Assert-Equal($label, $actual, $expected) {
+    if ([string]$actual -ne [string]$expected) { throw "$label : '$actual' <> '$expected'" }
+  }
+  Assert-Equal 'plain' (Get-ServiceExecutable 'C:\nssm\nssm.exe') 'C:\nssm\nssm.exe'
+  Assert-Equal 'quoted' (Get-ServiceExecutable '"C:\Program Files\nssm\win64\nssm.exe"') 'C:\Program Files\nssm\win64\nssm.exe'
+  Assert-Equal 'spaces' (Get-ServiceExecutable 'C:\Program Files\nssm\nssm.exe') 'C:\Program Files\nssm\nssm.exe'
+  Assert-Equal 'args' (Get-ServiceExecutable 'C:\nssm\nssm.exe run') 'C:\nssm\nssm.exe'
+  if (Test-NssmExecutable 'C:\tools\notnssm.exe') { throw 'notnssm.exe was treated as nssm' }
+  if (Test-NssmExecutable '"C:\tools\notnssm.exe"') { throw 'quoted notnssm.exe was treated as nssm' }
+  if (-not (Test-NssmExecutable 'C:\nssm\nssm.exe')) { throw 'nssm.exe was missed' }
+  if (-not (Test-NssmExecutable '"C:\Program Files\nssm\nssm.exe"')) { throw 'quoted nssm.exe was missed' }
+  if (-not (Test-NssmExecutable 'C:\apps\nssm\nssm64.exe')) { throw 'nssm64.exe was missed' }
+  $bytes = Get-RotateBytes ([pscustomobject]@{ AppRotateBytes = 5242880; AppRotateBytesHigh = 0 })
+  if ($bytes -ne 5242880) { throw "rotate bytes $bytes" }
+  if ((Get-RotateBytes ([pscustomobject]@{})) -ne 0) { throw 'missing rotate bytes' }
+  $exitKey = Join-Path 'HKLM:\SYSTEM\CurrentControlSet\Services\svcdash\Parameters' 'AppExit'
+  Assert-Equal 'exit key' $exitKey 'HKLM:\SYSTEM\CurrentControlSet\Services\svcdash\Parameters\AppExit'
+  Write-Output 'selftest ok'
+}
+
+if ($SelfTest) {
+  Invoke-SelfTest
+  exit 0
+}
+
+$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+$principal = New-Object Security.Principal.WindowsPrincipal($identity)
+$isSystem = $identity.User.Value -eq 'S-1-5-18'
+$isAdmin = $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+if (-not $isSystem -and -not $isAdmin) {
+  throw 'Run this script as administrator.'
+}
+
 $script:ServiceName = Get-SelfName
+$script:NssmExe = Find-NssmExe @(Get-CimInstance Win32_Service | Where-Object { Test-NssmExecutable ([string]$_.PathName) })
+if (-not $script:NssmExe) { Write-Log 'nssm.exe was not found from a service path or PATH.' }
 $failed = $null
 if (-not $Inventory) {
   try {
@@ -344,7 +491,7 @@ if (-not $Inventory) {
 }
 
 try {
-  Write-Inventory $(if ($script:NssmExe) { $null } else { 'nssm is not on PATH.' })
+  Write-Inventory $null
 } catch {
   Write-Log "Could not list NSSM services: $($_.Exception.Message)"
   try { Write-Inventory $_.Exception.Message } catch { Write-Log "Could not write the NSSM list: $($_.Exception.Message)" }

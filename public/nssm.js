@@ -13,7 +13,9 @@
   ];
   const EXITS = [
     ['Restart', 'Restart the program'],
-    ['Exit', 'Leave it stopped'],
+    ['Exit', 'Stop the service'],
+    ['Ignore', 'Do nothing'],
+    ['Suicide', 'Kill the program and stop the service'],
   ];
 
   let data = null;
@@ -217,7 +219,7 @@
       return;
     }
     detail.hidden = false;
-    const stamp = `${installing}:${service ? service.name : ''}:${service ? service.state : ''}:${data ? data.phase : ''}`;
+    const stamp = `${installing}:${service ? JSON.stringify(service) : ''}:${data ? data.phase : ''}:${data ? data.error : ''}`;
     if (stamp === formStamp) {
       paintState();
       return;
@@ -298,7 +300,7 @@
     ];
     if (locked) controls.forEach((node) => { node.disabled = true; });
 
-    if (installing) form.append(field('Windows service name', name, 'Letters, numbers, dots, underscores, and hyphens.'));
+    if (installing) form.append(field('Windows service name', name, 'Letters, numbers, spaces, and . _ - + & ( ).'));
     form.append(
       field('Display name', displayName),
       field('Description', description),

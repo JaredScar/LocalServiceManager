@@ -16,8 +16,10 @@ The first time macOS blocks the app, right-click it, choose Open, and confirm.
 EOF
 )
 
+# A draft is invisible to releases/latest. Publish only after the zip is attached,
+# so an installed dashboard never sees a release that is missing LocalServiceManager.zip.
 if ! gh release view "$tag" >/dev/null 2>&1; then
-  gh release create "$tag" --title "$tag" --notes "$notes"
+  gh release create "$tag" --draft --title "$tag" --notes "$notes"
 fi
 
 files=()
@@ -33,3 +35,4 @@ done
 printf 'Uploading:\n'
 printf '  %s\n' "${files[@]}"
 gh release upload "$tag" "${files[@]}" --clobber
+gh release edit "$tag" --draft=false --latest

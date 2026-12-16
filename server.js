@@ -834,9 +834,11 @@ function clipText(value, max) {
 }
 
 function presentNssmService(raw) {
-  const name = clipText(raw && raw.name, 80);
+  const name = clipText(raw && raw.name, 256);
   const startup = ['auto', 'delayed', 'manual', 'disabled'].includes(raw && raw.startup) ? raw.startup : 'manual';
   const environment = Array.isArray(raw && raw.environment) ? raw.environment : [];
+  const exits = ['Restart', 'Exit', 'Ignore', 'Suicide'];
+  const whole = (value, max) => Math.max(0, Math.min(max, Number(value) || 0));
   return {
     name,
     displayName: clipText((raw && raw.displayName) || name, 256),
@@ -849,12 +851,12 @@ function presentNssmService(raw) {
     directory: clipText(raw && raw.directory, 260),
     stdout: clipText(raw && raw.stdout, 260),
     stderr: clipText(raw && raw.stderr, 260),
-    rotateFiles: !raw || raw.rotateFiles !== false,
-    rotateOnline: !raw || raw.rotateOnline !== false,
-    rotateBytes: Math.max(0, Math.min(1073741824, Number(raw && raw.rotateBytes) || 0)),
-    exit: raw && raw.exit === 'Exit' ? 'Exit' : 'Restart',
-    restartDelay: Math.max(0, Math.min(3600000, Number(raw && raw.restartDelay) || 0)),
-    throttle: Math.max(0, Math.min(600000, Number(raw && raw.throttle) || 0)),
+    rotateFiles: Boolean(raw && raw.rotateFiles),
+    rotateOnline: Boolean(raw && raw.rotateOnline),
+    rotateBytes: whole(raw && raw.rotateBytes, 1099511627776),
+    exit: exits.includes(raw && raw.exit) ? raw.exit : 'Restart',
+    restartDelay: whole(raw && raw.restartDelay, 4294967295),
+    throttle: whole(raw && raw.throttle, 4294967295),
     environment: environment.map((line) => clipText(line, 1100)).filter(Boolean).slice(0, 40),
     self: name.toLowerCase() === String(config.self || 'svcdash').toLowerCase(),
   };
