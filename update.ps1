@@ -76,11 +76,16 @@ function Get-Release($repo) {
   $version = $Matches[1]
   if ($release.draft -or $release.prerelease) { throw "Latest release $tag is not a stable version." }
   $expected = "https://github.com/$repo/releases/download/$tag/LocalServiceManager.zip"
-  $asset = @($release.assets) | Where-Object { $_.name -eq 'LocalServiceManager.zip' } | Select-Object -First 1
-  if (-not $asset -or [string]$asset.browser_download_url -ne $expected) {
-    throw "Release $tag is missing LocalServiceManager.zip from $repo."
+  $asset = @($release.assets) | Where-Object { $_ -and $_.name -eq 'LocalServiceManager.zip' } | Select-Object -First 1
+  # The release page can exist before the workflow uploads the zip. That is a
+  # wait, not a broken install: the next run tries again.
+  $ready = [bool]($asset -and [string]$asset.browser_download_url -eq $expected)
+  return [pscustomobject]@{
+    Version = $version
+    Tag     = $tag
+    Url     = $expected
+    Ready   = $ready
   }
-  return $version, $tag, $expected
 }
 
 function Save-Url($url, $dest) {
@@ -175,8 +180,16 @@ $backup = Join-Path $Dir 'state\previous-release'
 $work = Join-Path $env:TEMP ("svcdash-update-" + [guid]::NewGuid().ToString('n'))
 
 try {
-  $version, $tag, $url = Get-Release $repo
+  $release = Get-Release $repo
+  $version = [string]$release.Version
+  $tag = [string]$release.Tag
+  $url = [string]$release.Url
   $script:Latest = $version
+  if (-not $release.Ready) {
+    Write-Log "Release $tag does not have LocalServiceManager.zip yet. The next run will try again."
+    Write-Status 'waiting' $null
+    exit 0
+  }
   if ((Compare-Release $version $script:Current) -le 0) {
     Write-Log "$script:Current is current ($tag)."
     Write-Status 'current' $null

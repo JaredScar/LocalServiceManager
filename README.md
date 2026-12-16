@@ -117,7 +117,7 @@ The first time macOS blocks it, right-click the app, choose Open, and confirm. O
 
 A Windows install checks GitHub about once an hour. `install.ps1` registers the scheduled task **`\svcdash\svcdash-update`**, which runs `update.ps1` as SYSTEM. When the latest release tag is newer than `version.json`, the task downloads `LocalServiceManager.zip`, keeps `config.json`, `state\`, `collected\`, and `logs\`, and runs `install.ps1` again. The dashboard stops for a few seconds. If the new copy does not answer, the task puts the previous copy back.
 
-The dashboard service can read that script and cannot change it, same as the collector. The header shows the running version. A banner appears when a newer release exists, and **Check now** asks GitHub again. The task is what installs it. Running `node server.js` yourself, or opening the Mac app, only shows the banner.
+The dashboard service can read that script and cannot change it, same as the collector. The header shows the running version. A banner appears when a newer release exists. **Check now** asks GitHub again and, on a Windows install, starts the updater task. If the release page is up before `LocalServiceManager.zip` is attached, the task waits and tries again. That wait is not a failed install. Running `node server.js` yourself, or opening the Mac app, only shows the banner.
 
 The first install of this updater still has to come from the setup program. After that, later releases install themselves. Set `"updates": { "enabled": false }` in `config.json` to stop that. The check is written to `logs\update.log`.
 

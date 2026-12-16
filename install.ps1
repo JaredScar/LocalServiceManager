@@ -156,6 +156,19 @@ if (Test-Path "$Dir\update.ps1") {
   $updateSettings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes 15) -MultipleInstances IgnoreNew -StartWhenAvailable
   Register-ScheduledTask -TaskName $updateName -TaskPath $taskPath -Action $updateAction -Trigger $updateEvery, $updateBoot -Principal $principal -Settings $updateSettings `
     -Description 'Service Dashboard: installs a newer GitHub release. Keeps config.json, state, collected, and logs.' -Force | Out-Null
+  # Let the service start this task, not change it. Check now uses that. The hourly trigger still runs if this fails.
+  try {
+    $scheduler = New-Object -ComObject Schedule.Service
+    $scheduler.Connect()
+    $folder = $scheduler.GetFolder('\svcdash')
+    $task = $folder.GetTask($updateName)
+    $sddl = $task.GetSecurityDescriptor(4)
+    if ($sddl -notlike "*$sid*") {
+      $task.SetSecurityDescriptor($sddl.Trim() + "(A;;GRGX;;;$sid)", 4)
+    }
+  } catch {
+    Write-Warning "Could not let the dashboard start the updater task. It still runs about once an hour. $($_.Exception.Message)"
+  }
   "Scheduled task: $taskPath$updateName (about once an hour, as SYSTEM)"
 }
 

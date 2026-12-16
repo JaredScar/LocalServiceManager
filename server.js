@@ -1283,7 +1283,13 @@ const server = http.createServer(async (req, res) => {
       }
       if (p === '/api/updates/check') {
         if (!isSameOriginRequest(req)) return sendJson(res, 403, { error: 'Request rejected (cross-site check failed).' });
-        return sendJson(res, 200, await updates.check(true));
+        const status = await updates.check(true);
+        // The hourly task is what installs. Check now starts that task when this
+        // copy is the Windows service and a newer release, or a failed attempt, is waiting.
+        if (status.applies && (status.behind || status.phase === 'failed' || status.phase === 'waiting')) {
+          execFile('schtasks.exe', ['/Run', '/TN', '\\svcdash\\svcdash-update'], { windowsHide: true }, () => {});
+        }
+        return sendJson(res, 200, status);
       }
       if (p === '/api/config') return await handleConfigSave(req, res);
       if (p === '/api/nssm') return await handleNssmPost(req, res);
