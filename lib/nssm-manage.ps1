@@ -76,14 +76,64 @@ function Get-ServiceExecutable([string]$PathName) {
   return ''
 }
 
+function Get-NssmFileName([string]$Exe) {
+  if (-not $Exe) { return '' }
+  $slash = [Math]::Max($Exe.LastIndexOf('\'), $Exe.LastIndexOf('/'))
+  if ($slash -ge 0) { return $Exe.Substring($slash + 1) }
+  return $Exe
+}
+
 function Test-NssmFileName([string]$Exe) {
-  return [System.IO.Path]::GetFileName($Exe) -match '^(?i)nssm(?:64)?\.exe$'
+  # Path.GetFileName throws on quotes and other characters that appear in service paths.
+  return (Get-NssmFileName $Exe) -match '^(?i)nssm(?:64)?\.exe$'
+}
+
+function Test-SafeServiceName([string]$Name) {
+  if (-not $Name -or $Name -eq '.' -or $Name -eq '..') { return $false }
+  return $Name -match '^[A-Za-z0-9][A-Za-z0-9 _.()+&-]{0,255}$'
 }
 
 function Test-NssmExecutable([string]$PathName) {
-  $exe = Get-ServiceExecutable $PathName
-  if (-not $exe) { return $false }
-  return Test-NssmFileName $exe
+  try {
+    if (-not $PathName) { return $false }
+    if ($PathName -match '(?i)(^|[\s"\\/])nssm(?:64)?\.exe($|[\s"])') { return $true }
+    $exe = Get-ServiceExecutable $PathName
+    if (-not $exe) { return $false }
+    return Test-NssmFileName $exe
+  } catch {
+    return $false
+  }
+}
+
+function Get-ServiceImagePath([string]$Name) {
+  try {
+    if (-not (Test-SafeServiceName $Name)) { return '' }
+    $key = "HKLM:\SYSTEM\CurrentControlSet\Services\$Name"
+    if (-not (Test-Path -LiteralPath $key)) { return '' }
+    return [string](Get-Item -LiteralPath $key).GetValue('ImagePath')
+  } catch {
+    return ''
+  }
+}
+
+function Test-NssmRegistry([string]$Name) {
+  # NSSM stores the program under Parameters\Application. The image path is the
+  # usual signal; this catches a service whose PathName the parser cannot read.
+  try {
+    if (-not (Test-SafeServiceName $Name)) { return $false }
+    $key = "HKLM:\SYSTEM\CurrentControlSet\Services\$Name\Parameters"
+    if (-not (Test-Path -LiteralPath $key)) { return $false }
+    $item = Get-Item -LiteralPath $key
+    $app = $item.GetValue('Application')
+    if ($null -eq $app -or -not ([string]$app).Trim()) { return $false }
+    if ($null -ne $item.GetValue('AppDirectory')) { return $true }
+    if ($null -ne $item.GetValue('AppParameters')) { return $true }
+    if ($null -ne $item.GetValue('AppStdout')) { return $true }
+    if (Test-Path -LiteralPath (Join-Path $key 'AppExit')) { return $true }
+    return $false
+  } catch {
+    return $false
+  }
 }
 
 function Add-NssmCandidate($list, [string]$Path) {
@@ -95,9 +145,17 @@ function Add-NssmCandidate($list, [string]$Path) {
 function Find-NssmExe($services) {
   $candidates = New-Object System.Collections.Generic.List[string]
   foreach ($svc in @($services)) {
-    if (-not $svc) { continue }
-    $exe = Get-ServiceExecutable ([string]$svc.PathName)
-    if ($exe -and (Test-NssmFileName $exe)) { Add-NssmCandidate $candidates $exe }
+    try {
+      if (-not $svc) { continue }
+      $paths = @([string]$svc.PathName)
+      if ($svc.Name) { $paths += Get-ServiceImagePath ([string]$svc.Name) }
+      foreach ($raw in $paths) {
+        $exe = Get-ServiceExecutable $raw
+        if ($exe -and (Test-NssmFileName $exe)) { Add-NssmCandidate $candidates $exe }
+      }
+    } catch {
+      Write-Log "Skipped a service while finding nssm.exe: $($_.Exception.Message)"
+    }
   }
   $cmd = Get-Command nssm.exe -ErrorAction SilentlyContinue
   if (-not $cmd) { $cmd = Get-Command nssm -ErrorAction SilentlyContinue }
@@ -116,7 +174,11 @@ function Find-NssmExe($services) {
     }
   }
   foreach ($path in $candidates) {
-    if ($path -and (Test-Path -LiteralPath $path)) { return (Resolve-Path -LiteralPath $path).Path }
+    try {
+      if ($path -and (Test-Path -LiteralPath $path)) { return (Resolve-Path -LiteralPath $path).Path }
+    } catch {
+      Write-Log "Skipped nssm candidate: $($_.Exception.Message)"
+    }
   }
   return ''
 }
@@ -197,9 +259,14 @@ function Set-OrReset([string]$Name, [string]$Parameter, [string]$Value) {
 }
 
 function Convert-Startup($service) {
-  if ($service.StartMode -eq 'Disabled') { return 'disabled' }
-  if ($service.StartMode -eq 'Manual') { return 'manual' }
-  if ($service.DelayedAutoStart) { return 'delayed' }
+  try {
+    if ($service.StartMode -eq 'Disabled') { return 'disabled' }
+    if ($service.StartMode -eq 'Manual') { return 'manual' }
+    # Some services deny this property. A throw here used to abandon the whole list.
+    $delayed = $false
+    try { $delayed = [bool]$service.DelayedAutoStart } catch { $delayed = $false }
+    if ($delayed) { return 'delayed' }
+  } catch { }
   return 'auto'
 }
 
@@ -240,9 +307,15 @@ function Get-SelfName {
 }
 
 function Test-NssmService([string]$Name) {
-  $svc = Get-CimInstance Win32_Service -Filter ("Name='{0}'" -f $Name.Replace("'", "''"))
+  if (Test-NssmRegistry $Name) { return $true }
+  try {
+    $svc = Get-CimInstance Win32_Service -Filter ("Name='{0}'" -f $Name.Replace("'", "''"))
+  } catch {
+    return $false
+  }
   if (-not $svc) { return $false }
-  return (Test-NssmExecutable ([string]$svc.PathName))
+  if (Test-NssmExecutable ([string]$svc.PathName)) { return $true }
+  return (Test-NssmExecutable (Get-ServiceImagePath $Name))
 }
 
 function Set-ServiceSettings([string]$Name, $spec) {
@@ -320,49 +393,80 @@ function Read-ServiceSettings([string]$Name) {
 function Write-Inventory([string]$errorText) {
   $services = New-Object System.Collections.ArrayList
   $self = Get-SelfName
-  $foundServices = @(Get-CimInstance Win32_Service | Where-Object { Test-NssmExecutable ([string]$_.PathName) })
-  if (-not $script:NssmExe) { $script:NssmExe = Find-NssmExe $foundServices }
+  $foundServices = New-Object System.Collections.ArrayList
+  try {
+    foreach ($svc in @(Get-CimInstance Win32_Service)) {
+      try {
+        $name = [string]$svc.Name
+        $path = [string]$svc.PathName
+        $image = Get-ServiceImagePath $name
+        if ((Test-NssmExecutable $path) -or (Test-NssmExecutable $image) -or (Test-NssmRegistry $name)) {
+          [void]$foundServices.Add($svc)
+        }
+      } catch {
+        Write-Log "Skipped a service while listing NSSM: $($_.Exception.Message)"
+      }
+    }
+  } catch {
+    if (-not $errorText) { $errorText = "Could not list Windows services: $($_.Exception.Message)" }
+    Write-Log $errorText
+  }
+  try {
+    if (-not $script:NssmExe) { $script:NssmExe = Find-NssmExe $foundServices }
+  } catch {
+    Write-Log "Could not find nssm.exe: $($_.Exception.Message)"
+  }
   if (-not $script:NssmExe -and -not $errorText) {
     $errorText = 'nssm.exe was not found. The list is from Windows, and changes apply once nssm.exe is available.'
   }
   foreach ($svc in $foundServices) {
-    $name = [string]$svc.Name
-    $settings = $null
     try {
-      $settings = Read-ServiceSettings $name
-    } catch {
-      Write-Log "Could not read ${name}: $($_.Exception.Message)"
-      $settings = @{
-        application = ''; parameters = ''; directory = ''; stdout = ''; stderr = ''
-        rotateFiles = $false; rotateOnline = $false; rotateBytes = 0
-        exit = 'Restart'; restartDelay = 0; throttle = 1500; environment = @()
+      $name = [string]$svc.Name
+      $settings = $null
+      try {
+        $settings = Read-ServiceSettings $name
+      } catch {
+        Write-Log "Could not read ${name}: $($_.Exception.Message)"
+        $settings = @{
+          application = ''; parameters = ''; directory = ''; stdout = ''; stderr = ''
+          rotateFiles = $false; rotateOnline = $false; rotateBytes = 0
+          exit = 'Restart'; restartDelay = 0; throttle = 1500; environment = @()
+        }
       }
+      $description = (([string]$svc.Description) -replace '\s+', ' ').Trim()
+      $item = @{
+        name          = $name
+        displayName   = [string]$svc.DisplayName
+        description   = $description
+        state         = [string]$svc.State
+        startup       = (Convert-Startup $svc)
+        account       = [string]$svc.StartName
+        application   = $settings.application
+        parameters    = $settings.parameters
+        directory     = $settings.directory
+        stdout        = $settings.stdout
+        stderr        = $settings.stderr
+        rotateFiles   = [bool]$settings.rotateFiles
+        rotateOnline  = [bool]$settings.rotateOnline
+        rotateBytes   = $settings.rotateBytes
+        exit          = $settings.exit
+        restartDelay  = $settings.restartDelay
+        throttle      = $settings.throttle
+        environment   = @($settings.environment)
+        self          = ($name -eq $self)
+      }
+      if ($item.description.Length -gt 1024) { $item.description = $item.description.Substring(0, 1024) }
+      if ($item.parameters.Length -gt 4000) { $item.parameters = $item.parameters.Substring(0, 4000) }
+      [void]$services.Add($item)
+    } catch {
+      Write-Log "Skipped a service while writing the NSSM list: $($_.Exception.Message)"
     }
-    $description = (([string]$svc.Description) -replace '\s+', ' ').Trim()
-    $item = @{
-      name          = $name
-      displayName   = [string]$svc.DisplayName
-      description   = $description
-      state         = [string]$svc.State
-      startup       = (Convert-Startup $svc)
-      account       = [string]$svc.StartName
-      application   = $settings.application
-      parameters    = $settings.parameters
-      directory     = $settings.directory
-      stdout        = $settings.stdout
-      stderr        = $settings.stderr
-      rotateFiles   = [bool]$settings.rotateFiles
-      rotateOnline  = [bool]$settings.rotateOnline
-      rotateBytes   = $settings.rotateBytes
-      exit          = $settings.exit
-      restartDelay  = $settings.restartDelay
-      throttle      = $settings.throttle
-      environment   = @($settings.environment)
-      self          = ($name -eq $self)
-    }
-    if ($item.description.Length -gt 1024) { $item.description = $item.description.Substring(0, 1024) }
-    if ($item.parameters.Length -gt 4000) { $item.parameters = $item.parameters.Substring(0, 4000) }
-    [void]$services.Add($item)
+  }
+  if ($services.Count -eq 0 -and ((-not $errorText) -or $errorText -like 'nssm.exe was not found*')) {
+    $image = Get-ServiceImagePath $self
+    if ($image.Length -gt 160) { $image = $image.Substring(0, 160) }
+    if (-not $image) { $image = '(no image path)' }
+    $errorText = "No NSSM services were found. Dashboard image: $image"
   }
 
   $payload = @{
@@ -379,6 +483,8 @@ function Write-Inventory([string]$errorText) {
   $outPath = Join-Path $outDir 'nssm.json'
   $utf8 = New-Object System.Text.UTF8Encoding $false
   [System.IO.File]::WriteAllText($outPath, $json, $utf8)
+  Write-Output ("NSSM services: {0}" -f $services.Count)
+  if ($errorText) { Write-Warning $errorText }
 }
 
 function Apply-Pending {
@@ -456,6 +562,14 @@ function Invoke-SelfTest {
   if (-not (Test-NssmExecutable 'C:\nssm\nssm.exe')) { throw 'nssm.exe was missed' }
   if (-not (Test-NssmExecutable '"C:\Program Files\nssm\nssm.exe"')) { throw 'quoted nssm.exe was missed' }
   if (-not (Test-NssmExecutable 'C:\apps\nssm\nssm64.exe')) { throw 'nssm64.exe was missed' }
+  if (-not (Test-NssmExecutable '\??\C:\Program Files\nssm\nssm.exe')) { throw 'device path was missed' }
+  $threw = $false
+  try { [void](Test-NssmExecutable 'C:\bad|path\nssm.exe') } catch { $threw = $true }
+  if ($threw) { throw 'a bad path made the NSSM test throw' }
+  if (Test-NssmExecutable 'C:\tools\notnssm.exe extra') { throw 'notnssm.exe with args was treated as nssm' }
+  if (Test-NssmRegistry 'svcdash-no-such-service') { throw 'a missing service looked like NSSM' }
+  $manual = Convert-Startup ([pscustomobject]@{ StartMode = 'Manual'; DelayedAutoStart = $true })
+  if ($manual -ne 'manual') { throw "manual startup became $manual" }
   $bytes = Get-RotateBytes ([pscustomobject]@{ AppRotateBytes = 5242880; AppRotateBytesHigh = 0 })
   if ($bytes -ne 5242880) { throw "rotate bytes $bytes" }
   if ((Get-RotateBytes ([pscustomobject]@{})) -ne 0) { throw 'missing rotate bytes' }
@@ -466,6 +580,20 @@ function Invoke-SelfTest {
 
 if ($SelfTest) {
   Invoke-SelfTest
+  $probe = Join-Path $env:TEMP ("svcdash-nssm-selftest-" + [guid]::NewGuid().ToString('n'))
+  $savedDir = $Dir
+  try {
+    $Dir = $probe
+    Write-Inventory $null
+    $file = Join-Path $probe 'collected\nssm.json'
+    if (-not (Test-Path -LiteralPath $file)) { throw 'inventory file was not written' }
+    $raw = Get-Content -LiteralPath $file -Raw
+    if ($raw -notmatch '"generatedAt"') { throw 'inventory has no generatedAt' }
+    if ($raw -notmatch '"services"\s*:\s*\[') { throw 'inventory services is not an array' }
+  } finally {
+    $Dir = $savedDir
+    Remove-Item -LiteralPath $probe -Recurse -Force -ErrorAction SilentlyContinue
+  }
   exit 0
 }
 
@@ -478,7 +606,12 @@ if (-not $isSystem -and -not $isAdmin) {
 }
 
 $script:ServiceName = Get-SelfName
-$script:NssmExe = Find-NssmExe @(Get-CimInstance Win32_Service | Where-Object { Test-NssmExecutable ([string]$_.PathName) })
+try {
+  $script:NssmExe = Find-NssmExe @()
+} catch {
+  Write-Log "Could not find nssm.exe: $($_.Exception.Message)"
+  $script:NssmExe = ''
+}
 if (-not $script:NssmExe) { Write-Log 'nssm.exe was not found from a service path or PATH.' }
 $failed = $null
 if (-not $Inventory) {

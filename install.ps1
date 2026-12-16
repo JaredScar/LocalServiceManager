@@ -145,6 +145,22 @@ Register-ScheduledTask -TaskName $taskName -TaskPath $taskPath -Action $action -
 Start-ScheduledTask -TaskPath $taskPath -TaskName $taskName
 "Scheduled task: $taskPath$taskName (every 2 minutes, as SYSTEM)"
 
+# The service may start these tasks. It may not change them. flags must be 0;
+# passing 4 raises "Value does not fall within the expected range."
+function Grant-TaskStart([string]$Name, [string]$AccountSid, [string]$Fallback) {
+  try {
+    $scheduler = New-Object -ComObject Schedule.Service
+    $scheduler.Connect()
+    $task = $scheduler.GetFolder('\svcdash').GetTask($Name)
+    $sddl = ([string]$task.GetSecurityDescriptor(4)).Replace([string][char]0, '').Trim()
+    if ($sddl -notlike "*${AccountSid}*") {
+      $task.SetSecurityDescriptor($sddl + "(A;;GRGX;;;$AccountSid)", 0)
+    }
+  } catch {
+    Write-Warning "$Fallback $($_.Exception.Message)"
+  }
+}
+
 # --- Updater scheduled task (runs as SYSTEM about once an hour) ---
 if (Test-Path "$Dir\update.ps1") {
   "`n--- Updates ---"
@@ -157,18 +173,7 @@ if (Test-Path "$Dir\update.ps1") {
   Register-ScheduledTask -TaskName $updateName -TaskPath $taskPath -Action $updateAction -Trigger $updateEvery, $updateBoot -Principal $principal -Settings $updateSettings `
     -Description 'Service Dashboard: installs a newer GitHub release. Keeps config.json, state, collected, and logs.' -Force | Out-Null
   # Let the service start this task, not change it. Check now uses that. The hourly trigger still runs if this fails.
-  try {
-    $scheduler = New-Object -ComObject Schedule.Service
-    $scheduler.Connect()
-    $folder = $scheduler.GetFolder('\svcdash')
-    $task = $folder.GetTask($updateName)
-    $sddl = $task.GetSecurityDescriptor(4)
-    if ($sddl -notlike "*$sid*") {
-      $task.SetSecurityDescriptor($sddl.Trim() + "(A;;GRGX;;;$sid)", 4)
-    }
-  } catch {
-    Write-Warning "Could not let the dashboard start the updater task. It still runs about once an hour. $($_.Exception.Message)"
-  }
+  Grant-TaskStart $updateName $sid 'Could not let the dashboard start the updater task. It still runs about once an hour.'
   "Scheduled task: $taskPath$updateName (about once an hour, as SYSTEM)"
 }
 
@@ -184,18 +189,7 @@ if (Test-Path "$Dir\lib\apply-config.ps1") {
   Register-ScheduledTask -TaskName $configName -TaskPath $taskPath -Action $configAction -Trigger $configEvery, $configBoot -Principal $principal -Settings $configSettings `
     -Description 'Service Dashboard: applies settings saved in the dashboard. Writes config.json and restarts the service.' -Force | Out-Null
   # Let the service start this task, not change it. A failure here only means a save waits for the next minute.
-  try {
-    $scheduler = New-Object -ComObject Schedule.Service
-    $scheduler.Connect()
-    $folder = $scheduler.GetFolder('\svcdash')
-    $task = $folder.GetTask($configName)
-    $sddl = $task.GetSecurityDescriptor(4)
-    if ($sddl -notlike "*$sid*") {
-      $task.SetSecurityDescriptor($sddl.Trim() + "(A;;GRGX;;;$sid)", 4)
-    }
-  } catch {
-    Write-Warning "Could not let the dashboard start the settings task. Saves still apply within a minute. $($_.Exception.Message)"
-  }
+  Grant-TaskStart $configName $sid 'Could not let the dashboard start the settings task. Saves still apply within a minute.'
   "Scheduled task: $taskPath$configName (when settings are saved, as SYSTEM)"
 }
 
@@ -210,20 +204,16 @@ if (Test-Path "$Dir\lib\nssm-manage.ps1") {
   $nssmSettings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes 5) -MultipleInstances IgnoreNew -StartWhenAvailable
   Register-ScheduledTask -TaskName $nssmName -TaskPath $taskPath -Action $nssmAction -Trigger $nssmEvery, $nssmBoot -Principal $principal -Settings $nssmSettings `
     -Description 'Service Dashboard: lists NSSM services and applies installs, edits, and start/stop from the NSSM page.' -Force | Out-Null
-  try {
-    $scheduler = New-Object -ComObject Schedule.Service
-    $scheduler.Connect()
-    $folder = $scheduler.GetFolder('\svcdash')
-    $task = $folder.GetTask($nssmName)
-    $sddl = $task.GetSecurityDescriptor(4)
-    if ($sddl -notlike "*$sid*") {
-      $task.SetSecurityDescriptor($sddl.Trim() + "(A;;GRGX;;;$sid)", 4)
-    }
-  } catch {
-    Write-Warning "Could not let the dashboard start the NSSM task. Changes still apply within a minute. $($_.Exception.Message)"
-  }
+  Grant-TaskStart $nssmName $sid 'Could not let the dashboard start the NSSM task. Changes still apply within a minute.'
   Start-ScheduledTask -TaskPath $taskPath -TaskName $nssmName
   "Scheduled task: $taskPath$nssmName (when NSSM services are changed, as SYSTEM)"
+  # Write the list here. The scheduled task is asynchronous, and the dashboard
+  # cannot start it when the grant above fails, so the page would stay empty.
+  try {
+    & "$Dir\lib\nssm-manage.ps1" -Dir $Dir -Inventory
+  } catch {
+    Write-Warning "Could not list NSSM services: $($_.Exception.Message)"
+  }
 }
 
 $out = "$Dir\collected\security.json"

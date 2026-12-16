@@ -130,7 +130,8 @@
     if (data.error) return data.error;
     if (data.phase === 'failed') return data.statusError || 'The last change did not apply.';
     if (data.phase === 'pending' || data.phase === 'applying') return 'Windows is applying this change.';
-    if (!data.services.length && data.mode === 'service') return 'Looking up NSSM services. This can take a few seconds.';
+    const count = data.services ? data.services.length : 0;
+    if (!count && data.mode === 'service' && !data.generatedAt) return 'Looking up NSSM services. This can take a few seconds.';
     return '';
   }
 

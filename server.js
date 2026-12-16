@@ -872,7 +872,12 @@ function readNssmInventory() {
       services: services.slice(0, 200).map(presentNssmService),
     };
   } catch {
-    return { generatedAt: null, error: null, services: [] };
+    const missing = !fs.existsSync(NSSM_FILE);
+    return {
+      generatedAt: null,
+      error: missing ? 'The NSSM list has not been written yet.' : 'The NSSM list could not be read.',
+      services: [],
+    };
   }
 }
 
