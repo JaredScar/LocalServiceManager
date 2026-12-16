@@ -8,22 +8,35 @@ const fs = require('fs');
 const fsp = fs.promises;
 const path = require('path');
 const { execFile } = require('child_process');
-const { readTailLines } = require('./lib/util');
+const { readTailLines, writeJsonAtomicSync } = require('./lib/util');
 const { createHistory } = require('./lib/history');
 const { createSites } = require('./lib/sites');
 const { buildPorts, buildAttacks, loadCollected, collectorProblem } = require('./lib/security');
 const { createNotify, certBand } = require('./lib/notify');
 const { createPatches, normalizePatchConfig } = require('./lib/patches');
 const { createUpdates, normalizeRepo } = require('./lib/updates');
+const {
+  normalizeConfigDocument,
+  reachableError,
+  dashboardUrl,
+  readConfigDocument,
+  writeConfigDocument,
+  readStatus,
+  patchProducts,
+} = require('./lib/config-doc');
 
 const CONFIG_PATH = process.env.SVCDASH_CONFIG || path.join(__dirname, 'config.json');
 const PUBLIC_DIR = path.join(__dirname, 'public');
 const AUDIT_LOG = process.env.SVCDASH_AUDIT || path.join(__dirname, 'logs', 'audit.log');
 // state: written by the dashboard. collected: written only by the SYSTEM collector task.
 const STATE_DIR = process.env.SVCDASH_STATE || path.join(__dirname, 'state');
+const CONFIG_PENDING = path.join(STATE_DIR, 'config-pending.json');
+const CONFIG_STATUS = path.join(STATE_DIR, 'config-status.json');
 const COLLECTED_FILE = process.env.SVCDASH_COLLECTED || path.join(__dirname, 'collected', 'security.json');
 const IS_WINDOWS = process.platform === 'win32';
 const MOCK = process.env.SVCDASH_MOCK === '1' || !IS_WINDOWS;
+// The installed service can read config.json and cannot write it. A SYSTEM task applies saves.
+const SERVICE_MODE = IS_WINDOWS && !MOCK && process.env.SVCDASH_SERVICE === '1';
 
 const log = (msg) => console.log(`${new Date().toISOString()} ${msg}`);
 
@@ -727,6 +740,78 @@ async function tailFile(filePath, wanted) {
 
 // ---------- http ----------
 
+function handleConfigGet(res) {
+  try {
+    const status = readStatus(CONFIG_STATUS);
+    sendJson(res, 200, {
+      config: readConfigDocument(CONFIG_PATH),
+      mode: SERVICE_MODE ? 'service' : 'direct',
+      phase: status.phase,
+      error: status.error,
+      products: patchProducts,
+    });
+  } catch (e) {
+    sendJson(res, 400, { error: e.message || 'Could not read config.json' });
+  }
+}
+
+async function handleConfigSave(req, res) {
+  if (!isSameOriginRequest(req)) return sendJson(res, 403, { error: 'Request rejected (cross-site check failed).' });
+  let body;
+  try {
+    body = await readJsonBody(req, 64 * 1024);
+  } catch (e) {
+    return sendJson(res, 400, { error: e.message });
+  }
+  let doc;
+  try {
+    doc = normalizeConfigDocument(body && body.config ? body.config : body);
+  } catch (e) {
+    return sendJson(res, 400, { error: e.message });
+  }
+  const requestHost = String(req.headers.host || '').toLowerCase();
+  const blocked = reachableError(doc, requestHost);
+  if (blocked) return sendJson(res, 400, { error: blocked });
+
+  try {
+    if (SERVICE_MODE) {
+      writeConfigDocument(CONFIG_PENDING, doc);
+      writeJsonAtomicSync(CONFIG_STATUS, { phase: 'pending', at: new Date().toISOString(), error: null });
+    } else {
+      const backup = path.join(path.dirname(CONFIG_PATH), 'config.previous.json');
+      if (fs.existsSync(CONFIG_PATH)) {
+        try { fs.copyFileSync(CONFIG_PATH, backup); } catch { /* the new settings are still written */ }
+      }
+      writeConfigDocument(CONFIG_PATH, doc);
+    }
+  } catch (e) {
+    const denied = e.code === 'EPERM' || e.code === 'EACCES';
+    const message = denied
+      ? 'This copy cannot change config.json. On Windows, save from the installed service, or edit the file as an administrator and run install.ps1.'
+      : (e.message || 'Could not save settings');
+    return sendJson(res, denied ? 403 : 500, { error: message });
+  }
+
+  const who = clientInfo(req);
+  await audit({ action: 'config', ip: who.ip, user: who.user, mode: SERVICE_MODE ? 'service' : 'direct' });
+  const url = dashboardUrl(doc);
+  const moved = Boolean(requestHost) && url.toLowerCase() !== `http://${requestHost}/`;
+  const where = moved ? ` It will be at ${url}` : '';
+  const message = SERVICE_MODE
+    ? `Saved. Windows will apply it and restart the dashboard.${where}`
+    : `Saved. Restart the dashboard to use these changes.${where}`;
+  sendJson(res, 200, {
+    mode: SERVICE_MODE ? 'service' : 'direct',
+    phase: SERVICE_MODE ? 'pending' : 'saved',
+    error: null,
+    message,
+    url,
+  });
+  if (SERVICE_MODE) {
+    execFile('schtasks.exe', ['/Run', '/TN', '\\svcdash\\svcdash-config'], { windowsHide: true }, () => {});
+  }
+}
+
 const STATIC = {
   '/': ['index.html', 'text/html; charset=utf-8'],
   '/index.html': ['index.html', 'text/html; charset=utf-8'],
@@ -735,6 +820,7 @@ const STATIC = {
   '/style.css': ['style.css', 'text/css; charset=utf-8'],
   '/charts.js': ['charts.js', 'text/javascript; charset=utf-8'],
   '/pages.js': ['pages.js', 'text/javascript; charset=utf-8'],
+  '/settings.js': ['settings.js', 'text/javascript; charset=utf-8'],
   '/logo.png': ['logo.png', 'image/png'],
   '/manifest.webmanifest': ['manifest.webmanifest', 'application/manifest+json'],
 };
@@ -886,6 +972,7 @@ const server = http.createServer(async (req, res) => {
         if (!isSameOriginRequest(req)) return sendJson(res, 403, { error: 'Request rejected (cross-site check failed).' });
         return sendJson(res, 200, await updates.check(true));
       }
+      if (p === '/api/config') return await handleConfigSave(req, res);
       return send(res, 404, 'Not found', 'text/plain; charset=utf-8');
     }
     if (req.method !== 'GET' && req.method !== 'HEAD') {
@@ -898,6 +985,7 @@ const server = http.createServer(async (req, res) => {
     if (p === '/api/security') return sendJson(res, 200, { mock: MOCK, ...(await getSecurity()) });
     if (p === '/api/patches') return sendJson(res, 200, await patches.summary(false));
     if (p === '/api/updates') return sendJson(res, 200, await updates.check(false));
+    if (p === '/api/config') return handleConfigGet(res);
 
     const m = p.match(/^\/api\/logs\/([A-Za-z0-9_.-]+)\/([a-z0-9]{1,12})$/);
     if (m && LOG_ID_RE.test(m[2])) return await handleLog(res, m[1], m[2], url);

@@ -24,6 +24,7 @@
       <a href="#/sites" data-nav="sites">Sites <span id="nav-sites-badge" class="nav-badge" hidden></span></a>
       <a href="#/patches" data-nav="patches">Patches <span id="nav-patches-badge" class="nav-badge" hidden></span></a>
       <a href="#/security" data-nav="security">Security <span id="nav-security-badge" class="nav-badge" hidden></span></a>
+      <a href="#/settings" data-nav="settings">Settings</a>
     </nav>
     <div class="top-actions">
       <span class="host-status">
@@ -286,6 +287,20 @@
         <div id="table-success" class="table-wrap"></div>
       </section>
     </div>
+
+    <!-- Settings -->
+    <div id="page-settings" data-page="settings" hidden>
+      <div class="page-intro row">
+        <div>
+          <p class="eyebrow">Settings</p>
+          <h2>Dashboard config</h2>
+          <p id="settings-lead" class="lede">Loading…</p>
+        </div>
+        <button id="settings-save" type="button" class="btn btn-primary">Save</button>
+      </div>
+      <p id="settings-note" class="muted" hidden></p>
+      <div id="settings-form" class="settings-stack"></div>
+    </div>
   </main>
 
   <dialog id="confirm" aria-labelledby="confirm-title">
@@ -308,6 +323,7 @@
 
   <script src="/charts.js"></script>
   <script src="/app.js"></script>
+  <script src="/settings.js"></script>
   <script src="/pages.js"></script>
 </body>
 </html>

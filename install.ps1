@@ -69,6 +69,9 @@ icacls "$Dir\collect.ps1" /inheritance:r /grant "Administrators:F" "SYSTEM:F" "N
 if (Test-Path "$Dir\update.ps1") {
   icacls "$Dir\update.ps1" /inheritance:r /grant "Administrators:F" "SYSTEM:F" "NT SERVICE\${svc}:R" | Out-Null
 }
+if (Test-Path "$Dir\lib\apply-config.ps1") {
+  icacls "$Dir\lib\apply-config.ps1" /inheritance:r /grant "Administrators:F" "SYSTEM:F" "NT SERVICE\${svc}:R" | Out-Null
+}
 if (Test-Path "$Dir\version.json") {
   icacls "$Dir\version.json" /inheritance:r /grant "Administrators:F" "SYSTEM:F" "NT SERVICE\${svc}:R" | Out-Null
 }
@@ -151,6 +154,33 @@ if (Test-Path "$Dir\update.ps1") {
   Register-ScheduledTask -TaskName $updateName -TaskPath $taskPath -Action $updateAction -Trigger $updateEvery, $updateBoot -Principal $principal -Settings $updateSettings `
     -Description 'Service Dashboard: installs a newer GitHub release. Keeps config.json, state, collected, and logs.' -Force | Out-Null
   "Scheduled task: $taskPath$updateName (about once an hour, as SYSTEM)"
+}
+
+# --- Settings task (SYSTEM). The dashboard queues a file; this task is what writes config.json. ---
+if (Test-Path "$Dir\lib\apply-config.ps1") {
+  "`n--- Settings ---"
+  $configName = 'svcdash-config'
+  $configAction = New-ScheduledTaskAction -Execute 'powershell.exe' `
+    -Argument "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$Dir\lib\apply-config.ps1`" -Dir `"$Dir`""
+  $configEvery = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 1) -RepetitionDuration (New-TimeSpan -Days 3650)
+  $configBoot = New-ScheduledTaskTrigger -AtStartup
+  $configSettings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes 10) -MultipleInstances IgnoreNew -StartWhenAvailable
+  Register-ScheduledTask -TaskName $configName -TaskPath $taskPath -Action $configAction -Trigger $configEvery, $configBoot -Principal $principal -Settings $configSettings `
+    -Description 'Service Dashboard: applies settings saved in the dashboard. Writes config.json and restarts the service.' -Force | Out-Null
+  # Let the service start this task, not change it. A failure here only means a save waits for the next minute.
+  try {
+    $scheduler = New-Object -ComObject Schedule.Service
+    $scheduler.Connect()
+    $folder = $scheduler.GetFolder('\svcdash')
+    $task = $folder.GetTask($configName)
+    $sddl = $task.GetSecurityDescriptor(4)
+    if ($sddl -notlike "*$sid*") {
+      $task.SetSecurityDescriptor($sddl.Trim() + "(A;;GRGX;;;$sid)", 4)
+    }
+  } catch {
+    Write-Warning "Could not let the dashboard start the settings task. Saves still apply within a minute. $($_.Exception.Message)"
+  }
+  "Scheduled task: $taskPath$configName (when settings are saved, as SYSTEM)"
 }
 
 $out = "$Dir\collected\security.json"

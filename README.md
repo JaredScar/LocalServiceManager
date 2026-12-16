@@ -73,6 +73,7 @@ Loopback listeners stay out of the ports table, and the note under the filters s
 | `public/` | The web page. |
 | `collect.ps1` | Collector that runs as SYSTEM every 2 minutes (see below). |
 | `update.ps1` | Installs a newer GitHub release. The Windows setup registers it as a scheduled task. |
+| `lib/apply-config.ps1` | Applies settings saved in the dashboard. The Windows setup registers it as a scheduled task. |
 | `version.json` | The version this copy was built from. A release replaces it with the tag. |
 | `setup.ps1` | Downloads a GitHub release and installs or updates the server. |
 | `install.ps1` | Registers the service, permissions, the collector, and the updater. The Windows setup program runs this. |
@@ -98,7 +99,7 @@ On a new server, setup writes `config.json` from the example. Edit that file (us
 - **`patches`:** optional. Leave it out and the page tracks whichever supported programs are installed. Set it to limit that list, or to point at an exe the search did not find. A listed program that is not there is shown as not installed, and is not counted on the badge. Known ids: `nodejs`, `php`, `mariadb`, `mysql`, `caddy`, `gitea`, `python`, `go`, `nginx`, `postgresql`, `redis`.
 - **`updates`:** optional. Leave it out and a Windows install updates itself. `"enabled": false` keeps the scheduled task but skips installing. The release it watches is `JaredScar/LocalServiceManager`.
 
-Then open http://127.0.0.1:3090. After you only change `config.json`, re-run `C:\apps\svcdash\install.ps1`.
+Then open http://127.0.0.1:3090. **Settings** in the dashboard edits the same file. On a Windows install, Save asks the scheduled task **`\svcdash\svcdash-config`** to write `config.json` and restart the service, which takes a few seconds. The dashboard service can queue that change and cannot edit the file or the task itself. A copy you started yourself, and the Mac app, use the new file the next time the dashboard starts. Editing `config.json` by hand still needs `C:\apps\svcdash\install.ps1` afterwards, so permissions match any new services or log paths.
 
 Running the setup program again updates the installation. Windows SmartScreen may warn the first time, because the program is not signed. Choose More info, then Run anyway.
 
@@ -163,7 +164,7 @@ The service you select has **Start**, **Stop**, and **Restart**, all behind a co
 
 - `"control": false` on a service makes it read-only.
 - `"allowControl": false` makes the whole dashboard read-only.
-- The dashboard can't restart itself; use `Restart-Service svcdash`.
+- The dashboard can't restart itself from the Services page; use `Restart-Service svcdash`. Saving settings on a Windows install does restart it, because that runs `install.ps1`.
 - Every action is logged to `logs/audit.log`, viewable from the Service Dashboard card.
 
 ## Remote access through Caddy (optional)
