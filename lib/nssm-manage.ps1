@@ -482,7 +482,9 @@ function Write-Inventory([string]$errorText) {
   New-Item -ItemType Directory -Force -Path $outDir | Out-Null
   $outPath = Join-Path $outDir 'nssm.json'
   $utf8 = New-Object System.Text.UTF8Encoding $false
-  [System.IO.File]::WriteAllText($outPath, $json, $utf8)
+  $tmpPath = "$outPath.tmp"
+  [System.IO.File]::WriteAllText($tmpPath, $json, $utf8)
+  Move-Item -LiteralPath $tmpPath -Destination $outPath -Force
   Write-Output ("NSSM services: {0}" -f $services.Count)
   if ($errorText) { Write-Warning $errorText }
 }

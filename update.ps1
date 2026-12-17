@@ -91,9 +91,12 @@ function Get-Release($repo) {
 function Save-Url($url, $dest) {
   $curl = Get-Command curl.exe -ErrorAction SilentlyContinue
   if ($curl) {
-    & curl.exe -fL --proto-redir=https --retry 3 --retry-delay 2 -o $dest $url
-    if ($LASTEXITCODE -ne 0) { throw "Download failed ($LASTEXITCODE): $url" }
-    return
+    # Windows curl rejects the one-token form --proto-redir=https and exits 2
+    # before it downloads anything. The value has to be a separate argument.
+    & curl.exe -fL --proto '=https' --proto-redir 'https' --retry 3 --retry-delay 2 -o $dest $url
+    if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $dest) -and ((Get-Item -LiteralPath $dest).Length -gt 0)) { return }
+    Write-Log "curl.exe could not download the release (exit $LASTEXITCODE). Trying the Windows download instead."
+    Remove-Item -LiteralPath $dest -Force -ErrorAction SilentlyContinue
   }
   Invoke-WebRequest -Headers @{ 'User-Agent' = 'svcdash' } -Uri $url -OutFile $dest -UseBasicParsing
 }

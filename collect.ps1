@@ -232,3 +232,25 @@ $json = ConvertTo-Json -InputObject $result -Depth 6 -Compress
 $tmp = Join-Path $OutDir 'security.json.tmp'
 [IO.File]::WriteAllText($tmp, $json, (New-Object System.Text.UTF8Encoding $false))
 Move-Item $tmp (Join-Path $OutDir 'security.json') -Force
+
+# The NSSM page reads collected\nssm.json. This task is already running as SYSTEM
+# on a normal install, so the list is written even when the NSSM task is not.
+$dashRoot = Split-Path -Parent $OutDir
+$nssmScript = Join-Path $dashRoot 'lib\nssm-manage.ps1'
+if ($dashRoot -and (Test-Path -LiteralPath $nssmScript)) {
+  try {
+    & $nssmScript -Dir $dashRoot -Inventory
+  } catch {
+    $why = $_.Exception.Message
+    if (-not $why) { $why = 'The NSSM list script failed.' }
+    $why = ($why -replace '\s+', ' ').Trim()
+    if ($why.Length -gt 240) { $why = $why.Substring(0, 240) }
+    $stamp = (Get-Date).ToUniversalTime().ToString('o')
+    $safe = $why.Replace('\', '\\').Replace('"', '\"')
+    $fallback = Join-Path $OutDir 'nssm.json'
+    if (-not (Test-Path -LiteralPath $fallback)) {
+      $body = '{"generatedAt":"' + $stamp + '","error":"' + $safe + '","services":[]}'
+      [IO.File]::WriteAllText($fallback, $body, (New-Object System.Text.UTF8Encoding $false))
+    }
+  }
+}
