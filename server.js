@@ -836,7 +836,9 @@ function clipText(value, max) {
 function presentNssmService(raw) {
   const name = clipText(raw && raw.name, 256);
   const startup = ['auto', 'delayed', 'manual', 'disabled'].includes(raw && raw.startup) ? raw.startup : 'manual';
-  const environment = Array.isArray(raw && raw.environment) ? raw.environment : [];
+  const environment = Array.isArray(raw && raw.environment)
+    ? raw.environment
+    : (raw && raw.environment ? [raw.environment] : []);
   const exits = ['Restart', 'Exit', 'Ignore', 'Suicide'];
   const whole = (value, max) => Math.max(0, Math.min(max, Number(value) || 0));
   return {
@@ -863,8 +865,23 @@ function presentNssmService(raw) {
 }
 
 function readNssmInventory() {
+  let raw;
   try {
-    const data = JSON.parse(fs.readFileSync(NSSM_FILE, 'utf8').replace(/^\uFEFF/, ''));
+    raw = fs.readFileSync(NSSM_FILE, 'utf8');
+  } catch (e) {
+    // Access denied is not ENOENT. existsSync hides that and the page says the
+    // list was never written, which is what a locked-down file looks like.
+    const denied = e && e.code && e.code !== 'ENOENT';
+    return {
+      generatedAt: null,
+      error: denied
+        ? 'The NSSM list is written, but the dashboard service cannot read it.'
+        : 'The NSSM list has not been written yet.',
+      services: [],
+    };
+  }
+  try {
+    const data = JSON.parse(String(raw).replace(/^\uFEFF/, ''));
     const services = Array.isArray(data.services) ? data.services : (data.services ? [data.services] : []);
     return {
       generatedAt: data.generatedAt || null,
@@ -872,10 +889,9 @@ function readNssmInventory() {
       services: services.slice(0, 200).map(presentNssmService),
     };
   } catch {
-    const missing = !fs.existsSync(NSSM_FILE);
     return {
       generatedAt: null,
-      error: missing ? 'The NSSM list has not been written yet.' : 'The NSSM list could not be read.',
+      error: 'The NSSM list could not be read.',
       services: [],
     };
   }

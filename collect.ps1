@@ -235,22 +235,26 @@ Move-Item $tmp (Join-Path $OutDir 'security.json') -Force
 
 # The NSSM page reads collected\nssm.json. This task is already running as SYSTEM
 # on a normal install, so the list is written even when the NSSM task is not.
+# The script exits 0 when it swallows its own failure, so a missing file is checked
+# here too. This process just wrote security.json, so it can write the fallback.
 $dashRoot = Split-Path -Parent $OutDir
 $nssmScript = Join-Path $dashRoot 'lib\nssm-manage.ps1'
+$nssmFile = Join-Path $OutDir 'nssm.json'
 if ($dashRoot -and (Test-Path -LiteralPath $nssmScript)) {
+  $why = $null
   try {
     & $nssmScript -Dir $dashRoot -Inventory
   } catch {
     $why = $_.Exception.Message
-    if (-not $why) { $why = 'The NSSM list script failed.' }
+  }
+  if (-not (Test-Path -LiteralPath $nssmFile)) {
+    if (-not $why) { $why = 'The NSSM list script finished without writing the list.' }
     $why = ($why -replace '\s+', ' ').Trim()
     if ($why.Length -gt 240) { $why = $why.Substring(0, 240) }
     $stamp = (Get-Date).ToUniversalTime().ToString('o')
     $safe = $why.Replace('\', '\\').Replace('"', '\"')
-    $fallback = Join-Path $OutDir 'nssm.json'
-    if (-not (Test-Path -LiteralPath $fallback)) {
-      $body = '{"generatedAt":"' + $stamp + '","error":"' + $safe + '","services":[]}'
-      [IO.File]::WriteAllText($fallback, $body, (New-Object System.Text.UTF8Encoding $false))
-    }
+    $body = '{"generatedAt":"' + $stamp + '","error":"' + $safe + '","services":[]}'
+    [IO.File]::WriteAllText($nssmFile, $body, (New-Object System.Text.UTF8Encoding $false))
+    & icacls.exe $nssmFile /grant 'NT SERVICE\svcdash:R' 2>&1 | Out-Null
   }
 }

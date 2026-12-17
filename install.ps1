@@ -63,6 +63,9 @@ icacls "$Dir\state" /grant "NT SERVICE\${svc}:(OI)(CI)M" | Out-Null
 # collected: written only by the SYSTEM collector task; the dashboard can only read it
 New-Item -ItemType Directory "$Dir\collected" -Force | Out-Null
 icacls "$Dir\collected" /inheritance:r /grant "Administrators:(OI)(CI)F" "SYSTEM:(OI)(CI)F" "NT SERVICE\${svc}:(OI)(CI)RX" | Out-Null
+if ($LASTEXITCODE -ne 0) {
+  Write-Warning "Could not set permissions on $Dir\collected (icacls $LASTEXITCODE). The NSSM list may stay hidden from the dashboard."
+}
 
 # collect.ps1 and update.ps1 run as SYSTEM, so only administrators may change them
 icacls "$Dir\collect.ps1" /inheritance:r /grant "Administrators:F" "SYSTEM:F" "NT SERVICE\${svc}:R" | Out-Null
@@ -205,6 +208,9 @@ if (Test-Path "$Dir\lib\nssm-manage.ps1") {
   Register-ScheduledTask -TaskName $nssmName -TaskPath $taskPath -Action $nssmAction -Trigger $nssmEvery, $nssmBoot -Principal $principal -Settings $nssmSettings `
     -Description 'Service Dashboard: lists NSSM services and applies installs, edits, and start/stop from the NSSM page.' -Force | Out-Null
   Grant-TaskStart $nssmName $sid 'Could not let the dashboard start the NSSM task. Changes still apply within a minute.'
+  # A previous run can still be inside its five-minute limit. IgnoreNew would
+  # then drop this start, and the page would keep the old missing list.
+  Stop-ScheduledTask -TaskPath $taskPath -TaskName $nssmName -ErrorAction SilentlyContinue
   Start-ScheduledTask -TaskPath $taskPath -TaskName $nssmName
   "Scheduled task: $taskPath$nssmName (when NSSM services are changed, as SYSTEM)"
   # Write the list here. The scheduled task is asynchronous, and the dashboard
@@ -213,6 +219,14 @@ if (Test-Path "$Dir\lib\nssm-manage.ps1") {
     & "$Dir\lib\nssm-manage.ps1" -Dir $Dir -Inventory
   } catch {
     Write-Warning "Could not list NSSM services: $($_.Exception.Message)"
+  }
+  $nssmFile = Join-Path $Dir 'collected\nssm.json'
+  if (Test-Path -LiteralPath $nssmFile) {
+    icacls $nssmFile /grant "Administrators:F" | Out-Null
+    icacls $nssmFile /grant "SYSTEM:F" | Out-Null
+    icacls $nssmFile /grant "NT SERVICE\${svc}:R" | Out-Null
+  } else {
+    Write-Warning "The NSSM list was not written. See $Dir\logs\nssm.log"
   }
 }
 

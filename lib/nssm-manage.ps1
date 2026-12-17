@@ -390,6 +390,73 @@ function Read-ServiceSettings([string]$Name) {
   }
 }
 
+function Grant-Ace([string]$Path, [string]$Ace) {
+  # A missing account makes icacls fail the whole command, so each grant is separate.
+  # stderr stays off the console; a real failure is written to logs\nssm.log.
+  $prev = $ErrorActionPreference
+  $ErrorActionPreference = 'Continue'
+  try {
+    & icacls.exe $Path /grant $Ace 2>&1 | Out-Null
+  } finally {
+    $ErrorActionPreference = $prev
+  }
+  if ($LASTEXITCODE -ne 0) {
+    Write-Log "Could not grant $Ace on $Path (icacls $LASTEXITCODE)."
+  }
+}
+
+function Save-NssmJson([string]$Json) {
+  $outDir = Join-Path $Dir 'collected'
+  New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+  # install.ps1 removes inherited access on this folder. A new file can then be
+  # invisible to NT SERVICE\svcdash, and Node reports that as a missing list.
+  Grant-Ace $outDir 'Administrators:(OI)(CI)F'
+  Grant-Ace $outDir 'SYSTEM:(OI)(CI)F'
+  Grant-Ace $outDir 'NT SERVICE\svcdash:(OI)(CI)RX'
+  $outPath = Join-Path $outDir 'nssm.json'
+  $utf8 = New-Object System.Text.UTF8Encoding $false
+  $tmp = Join-Path $outDir 'nssm.json.tmp'
+  try {
+    [System.IO.File]::WriteAllText($tmp, $Json, $utf8)
+    if (Test-Path -LiteralPath $outPath) { Remove-Item -LiteralPath $outPath -Force }
+    [System.IO.File]::Move($tmp, $outPath)
+  } catch {
+    [System.IO.File]::WriteAllText($outPath, $Json, $utf8)
+    Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+  }
+  Grant-Ace $outPath 'Administrators:F'
+  Grant-Ace $outPath 'SYSTEM:F'
+  Grant-Ace $outPath 'NT SERVICE\svcdash:R'
+}
+
+function ConvertTo-JsonString([string]$Text) {
+  if ($null -eq $Text) { return 'null' }
+  $safe = $Text.Replace('\', '\\').Replace('"', '\"').Replace("`r", '\r').Replace("`n", '\n')
+  if ($safe.Length -gt 240) { $safe = $safe.Substring(0, 240) }
+  return '"' + $safe + '"'
+}
+
+function Convert-InventoryJson($payload) {
+  try {
+    Add-Type -AssemblyName System.Web.Extensions
+    $serializer = New-Object System.Web.Script.Serialization.JavaScriptSerializer
+    $serializer.MaxJsonLength = 8388608
+    return $serializer.Serialize($payload)
+  } catch {
+    Write-Log "Could not encode the NSSM list: $($_.Exception.Message)"
+  }
+  # One service becomes an object under Windows PowerShell 5.1. The page accepts that.
+  return (ConvertTo-Json -InputObject $payload -Depth 6 -Compress)
+}
+
+function Write-MinimalInventory([string]$Why) {
+  if (-not $Why) { $Why = 'The NSSM list could not be written.' }
+  $stamp = (Get-Date).ToUniversalTime().ToString('o')
+  $body = '{"generatedAt":"' + $stamp + '","error":' + (ConvertTo-JsonString $Why) + ',"services":[]}'
+  Save-NssmJson $body
+  Write-Warning $Why
+}
+
 function Write-Inventory([string]$errorText) {
   $services = New-Object System.Collections.ArrayList
   $self = Get-SelfName
@@ -474,17 +541,7 @@ function Write-Inventory([string]$errorText) {
     error       = $(if ($errorText) { $errorText } else { $null })
     services    = @($services.ToArray())
   }
-  Add-Type -AssemblyName System.Web.Extensions
-  $serializer = New-Object System.Web.Script.Serialization.JavaScriptSerializer
-  $serializer.MaxJsonLength = 8388608
-  $json = $serializer.Serialize($payload)
-  $outDir = Join-Path $Dir 'collected'
-  New-Item -ItemType Directory -Force -Path $outDir | Out-Null
-  $outPath = Join-Path $outDir 'nssm.json'
-  $utf8 = New-Object System.Text.UTF8Encoding $false
-  $tmpPath = "$outPath.tmp"
-  [System.IO.File]::WriteAllText($tmpPath, $json, $utf8)
-  Move-Item -LiteralPath $tmpPath -Destination $outPath -Force
+  Save-NssmJson (Convert-InventoryJson $payload)
   Write-Output ("NSSM services: {0}" -f $services.Count)
   if ($errorText) { Write-Warning $errorText }
 }
@@ -628,8 +685,20 @@ if (-not $Inventory) {
 try {
   Write-Inventory $null
 } catch {
-  Write-Log "Could not list NSSM services: $($_.Exception.Message)"
-  try { Write-Inventory $_.Exception.Message } catch { Write-Log "Could not write the NSSM list: $($_.Exception.Message)" }
+  $why = $_.Exception.Message
+  if (-not $why) { $why = 'The NSSM list could not be written.' }
+  Write-Log "Could not list NSSM services: $why"
+  try {
+    Write-Inventory $why
+  } catch {
+    Write-Log "Could not write the NSSM list: $($_.Exception.Message)"
+    try { Write-MinimalInventory $why } catch { Write-Log "Could not write a fallback NSSM list: $($_.Exception.Message)" }
+  }
+}
+
+$written = Join-Path $Dir 'collected\nssm.json'
+if (-not (Test-Path -LiteralPath $written)) {
+  throw "The NSSM list was not written to $written"
 }
 
 if ($failed) { exit 1 }
